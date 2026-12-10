@@ -69,7 +69,8 @@ class AgentSession:
                  namespace_counts: dict,
                  config: Optional[SessionConfig] = None,
                  vision: Optional[bool] = None,
-                 destructive_check: Optional[Callable[[str, dict], bool]] = None):
+                 destructive_check: Optional[Callable[[str, dict], bool]] = None,
+                 scene_context: Optional[Callable[[], Optional[str]]] = None):
         self.llm = llm_runner
         self.tool_runner = tool_runner
         self.project = project
@@ -77,6 +78,10 @@ class AgentSession:
         self.config = config or SessionConfig()
         self.vision = vision
         self.destructive_check = destructive_check or _default_destructive
+        # injected by the bridge: short description of the live Blender
+        # selection/scene, appended to user follow-ups so the model can
+        # reference "the selected object" conversationally
+        self.scene_context = scene_context
 
         self.state = SessionState.IDLE
         self.messages: List[dict] = []
@@ -86,6 +91,8 @@ class AgentSession:
         self.result_summary: Optional[str] = None
         self._completion_meta: dict = {}
         self._nudge_pending = False
+        self._queued_messages: List[str] = []
+        self.restored = False
 
         self.on_event: Optional[Callable[[SessionEvent], None]] = None
         self.compacted = False
@@ -113,8 +120,88 @@ class AgentSession:
         self.pending = None
         self.result_summary = None
         self.compacted = False
+        self._queued_messages = []
+        self.restored = False
         self._state(SessionState.REQUESTING)
         self._submit_request()
+
+    # -- conversational follow-ups -----------------------------------------
+
+    def send_message(self, text: str) -> str:
+        """Add a user message to the *same* conversation.
+
+        Returns 'queued' when inference/tool work is in flight (the message
+        is injected at the next request boundary), or 'submitted' when this
+        call resumed/continued the conversation immediately.
+        """
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("Empty message")
+        if self.state in (SessionState.REQUESTING, SessionState.EXECUTING,
+                          SessionState.AWAITING_APPROVAL, SessionState.PAUSED):
+            self._queued_messages.append(text)
+            self._emit("log", f"Message queued ({len(self._queued_messages)} "
+                              "pending) — will be sent at the next request")
+            return "queued"
+        # idle / terminal: continue the conversation with the same context
+        if not self.messages:
+            raise RuntimeError("No conversation to continue")
+        self.result_summary = None
+        self._nudge_pending = False
+        # fresh iteration budget per conversation turn (previous task budget
+        # must not block follow-ups), but tool-call totals stay honest
+        self.iterations = 0
+        self._append_user_message(text)
+        self._state(SessionState.REQUESTING)
+        self._drain_queued()
+        self._submit_request()
+        return "submitted"
+
+    def interrupt(self, text: str = "") -> str:
+        """Cancel the in-flight request and immediately submit `text` (if
+        any) as the next user turn. The cancelled partial completion is
+        discarded by the runner; the conversation continues from the last
+        complete assistant/tool state.
+        """
+        if self.state in TERMINAL_STATES:
+            return self.send_message(text) if text else "cancelled"
+        try:
+            self.llm.cancel()
+        except Exception:  # noqa: BLE001
+            pass
+        self.pending = None
+        self._queued_messages = []
+        self._state(SessionState.CANCELLED)
+        if text:
+            # reopening a cancelled conversation for the next turn
+            self.result_summary = None
+            self._nudge_pending = False
+            self.iterations = 0
+            self._append_user_message(text)
+            self._state(SessionState.REQUESTING)
+            self._submit_request()
+            return "submitted"
+        return "cancelled"
+
+    @property
+    def queued_count(self) -> int:
+        return len(self._queued_messages)
+
+    def _append_user_message(self, text: str) -> None:
+        context = None
+        if self.scene_context is not None:
+            try:
+                context = self.scene_context()
+            except Exception:  # noqa: BLE001 — context is best-effort
+                context = None
+        content = f"{text}\n\n[Scene context: {context}]" if context else text
+        self.messages.append({"role": "user", "content": content})
+        self._emit("user", text)
+
+    def _drain_queued(self) -> None:
+        while self._queued_messages:
+            text = self._queued_messages.pop(0)
+            self._append_user_message(text)
 
     def approve(self) -> None:
         if self.state == SessionState.AWAITING_APPROVAL and self.pending:
@@ -133,6 +220,7 @@ class AgentSession:
                  "error": {"code": "E_REJECTED", "message": reason}},
             )
             self._state(SessionState.REQUESTING)
+            self._drain_queued()
             self._submit_request()
 
     def pause(self) -> None:
@@ -193,6 +281,17 @@ class AgentSession:
         if completion.recovered:
             self._emit("log", f"[recovery] {completion.recovery_note}")
 
+        # surface the assistant message (text + usage + reasoning honesty)
+        if completion.content:
+            self._emit("assistant", completion.content,
+                       data={"text": completion.content,
+                             "usage": completion.usage or None,
+                             "reasoning": completion.reasoning})
+        elif not completion.tool_calls:
+            self._emit("assistant", "(empty assistant message)",
+                       data={"text": None, "usage": completion.usage or None,
+                             "reasoning": completion.reasoning})
+
         assistant_msg: dict = {"role": "assistant", "content": completion.content}
         if completion.tool_calls:
             assistant_msg["tool_calls"] = [
@@ -229,6 +328,7 @@ class AgentSession:
         calls = getattr(self, "_current_calls", [])
         if not calls:
             self._state(SessionState.REQUESTING)
+            self._drain_queued()
             self._maybe_compact()
             self._submit_request()
             return
@@ -276,12 +376,15 @@ class AgentSession:
         if self.iterations >= 0 and self.tool_calls > self.config.max_tool_calls:
             self._fail_budget("tool call budget exhausted")
             return
+        import time as _time
+        _t0 = _time.monotonic()
         try:
             outcome = self.tool_runner(call.name, call.arguments)
         except Exception as exc:  # noqa: BLE001 — tool failures must not crash loop
             from ..core.errors import as_error_dict
             outcome = {"result": {"ok": False, "operation": call.name,
                                   "error": as_error_dict(exc)}, "images": []}
+        duration_s = round(_time.monotonic() - _t0, 3)
         result = outcome.get("result", {})
         images = outcome.get("images") or []
         # record into persistent project state
@@ -295,16 +398,30 @@ class AgentSession:
                 target=call.arguments.get("target", ""), kind=call.arguments.get("kind", ""),
                 summary=result.get("data", {}),
             )
-        self.project.save()
-        # surface every tool call and failure in the UI log
+        # structured tool event for the chat timeline: name, args, status,
+        # duration, error/result summary, and the full payload for verbose
         if result.get("ok"):
-            self._emit("log", f"Tool {op_name}: ok")
+            summary = _summarize_result(result.get("data"))
+            self._emit("log", f"Tool {op_name}: ok ({duration_s}s)")
+            self._emit("tool", f"{op_name}", data={
+                "tool": call.name, "operation": op_name,
+                "arguments": call.arguments, "ok": True,
+                "duration_s": duration_s, "summary": summary,
+                "payload": result.get("data"),
+            })
         else:
             err = result.get("error") or {}
-            self._emit("error",
-                       f"Tool {op_name} failed: {err.get('code', '?')} "
-                       f"{err.get('message', '')}".rstrip())
+            line = (f"Tool {op_name} failed: {err.get('code', '?')} "
+                    f"{err.get('message', '')}").rstrip()
+            self._emit("error", line)
+            self._emit("tool", op_name, data={
+                "tool": call.name, "operation": op_name,
+                "arguments": call.arguments, "ok": False,
+                "duration_s": duration_s, "error": err,
+                "payload": result,
+            })
         self._append_tool_result(call.tool_call_id, result, images)
+        self.project.save()
         self._state(SessionState.EXECUTING)
         self._run_next_call()
 
@@ -362,6 +479,58 @@ class AgentSession:
         self.result_summary = f"Halted: {reason}"
         self._state(SessionState.FAILED)
 
+    def retry(self) -> bool:
+        """Re-issue the last inference request (after an error or cancel).
+
+        Does not duplicate user messages; the model sees the same context.
+        Returns False when there is nothing to retry.
+        """
+        if not self.messages or self.state not in (
+                SessionState.FAILED, SessionState.CANCELLED, SessionState.IDLE):
+            return False
+        self.result_summary = None
+        self._nudge_pending = False
+        self._state(SessionState.REQUESTING)
+        self._submit_request()
+        return True
+
+    # -- persistence --------------------------------------------------------
+
+    def to_dict(self) -> dict:
+        """Serializable conversation snapshot (no secrets — messages only)."""
+        return {
+            "messages": self.messages,
+            "state": self.state.value,
+            "iterations": self.iterations,
+            "tool_calls": self.tool_calls,
+            "result_summary": self.result_summary,
+        }
+
+    @classmethod
+    def from_saved(cls, saved: dict, llm_runner, tool_runner,
+                   project: ProjectState, namespace_counts: dict,
+                   config: Optional[SessionConfig] = None,
+                   vision: Optional[bool] = None,
+                   destructive_check=None,
+                   scene_context=None) -> "AgentSession":
+        """Restore a session from a persisted snapshot. The restored session
+        sits in IDLE with its full history; the next send_message() continues
+        it. Malformed snapshots raise ValueError rather than half-loading."""
+        messages = saved.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("Saved conversation has no messages")
+        session = cls(llm_runner=llm_runner, tool_runner=tool_runner,
+                      project=project, namespace_counts=namespace_counts,
+                      config=config, vision=vision,
+                      destructive_check=destructive_check,
+                      scene_context=scene_context)
+        session.messages = list(messages)
+        session.iterations = int(saved.get("iterations", 0))
+        session.tool_calls = int(saved.get("tool_calls", 0))
+        session.result_summary = saved.get("result_summary")
+        session.restored = True
+        return session
+
     def _state(self, new_state: SessionState) -> None:
         if new_state != self.state:
             self._emit("state", f"State: {self.state.value} -> {new_state.value}")
@@ -378,3 +547,16 @@ def _default_destructive(name: str, arguments: dict) -> bool:
     if name == "execute":
         return bool(arguments.get("_destructive", False))
     return False
+
+
+def _summarize_result(data, limit: int = 160) -> str:
+    """Short one-line summary of an operation result for the timeline."""
+    import json as _json
+    if data is None:
+        return ""
+    try:
+        text = _json.dumps(data, ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = str(data)
+    text = text.replace("\n", " ")
+    return text if len(text) <= limit else text[:limit - 1] + "…"

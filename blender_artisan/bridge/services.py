@@ -51,22 +51,49 @@ class SceneService:
 
     def inventory(self) -> dict:
         items = []
+        selected = []
+        active = None
+        context_sel = getattr(bpy.context, "selected_objects", []) or []
+        selected_names = {o.name for o in context_sel}
+        active_obj = getattr(bpy.context, "active_object", None)
+        active = active_obj.name if active_obj else None
         for obj in bpy.context.scene.objects:
             entry = {
                 "name": obj.name,
                 "type": obj.type,
                 "location": [round(v, 4) for v in obj.location],
                 "dimensions": [round(v, 4) for v in obj.dimensions],
+                "selected": obj.name in selected_names,
             }
             if obj.type == "MESH":
                 me = obj.data
                 entry["vertices"] = len(me.vertices)
                 entry["faces"] = len(me.polygons)
-                ident = None
-                items.append(entry)
-            else:
-                items.append(entry)
-        return {"scene": bpy.context.scene.name, "object_count": len(items), "objects": items}
+            items.append(entry)
+        if active_obj:
+            selected.append(active_obj.name)
+        return {"scene": bpy.context.scene.name, "object_count": len(items),
+                "active_object": active, "selected": selected,
+                "objects": items}
+
+    def selection_summary(self) -> Optional[str]:
+        """Short human-readable selection line injected into follow-up
+        messages so the model can reference 'the selected object'."""
+        sel = list(getattr(bpy.context, "selected_objects", []) or [])
+        active = getattr(bpy.context, "active_object", None)
+        if not sel and active is None:
+            return "nothing selected"
+        parts = []
+        for obj in sel[:8]:
+            desc = f"{obj.name} ({obj.type}"
+            if obj.type == "MESH" and obj.data is not None:
+                desc += f", {len(obj.data.vertices)} verts"
+            parts.append(desc + ")")
+        text = "selected: " + ", ".join(parts) if parts else ""
+        if active is not None:
+            text += (f"; active: {active.name}" if text
+                     else f"active: {active.name}")
+        return text
 
     def object_info(self, name: str) -> dict:
         obj = self.get_mesh(name)

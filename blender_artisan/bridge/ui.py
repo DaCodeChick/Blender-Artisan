@@ -36,6 +36,10 @@ class ArtisanSceneProps(bpy.types.PropertyGroup):
         name="Probe state", default="NONE",
         description="NONE | PENDING | OK | ERROR")
     probe_message: StringProperty(default="")
+    # chat workspace
+    chat_verbose: BoolProperty(
+        name="Verbose tool details", default=False,
+        description="Show full structured payloads for tool calls in chat")
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +95,9 @@ class VIEW3D_PT_artisan(bpy.types.Panel):
 
         # checkpoint quick actions
         row = layout.row(align=True)
-        row.operator("artisan.save_checkpoint", icon="FAKE_USER_ON", text="Checkpoint")
+        row.operator("artisan.open_chat", icon="TEXT", text="Open Chat")
+        row.operator("artisan.save_checkpoint", icon="FAKE_USER_ON",
+                     text="Checkpoint")
 
         # status + log
         layout.separator()
@@ -166,6 +172,8 @@ class ARTISAN_OT_start_task(bpy.types.Operator):
         except Exception as exc:  # noqa: BLE001
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
+        from . import chat as chat_module
+        chat_module.reset_timeline()
         props.status = session.state.value
         return {"FINISHED"}
 

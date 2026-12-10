@@ -331,6 +331,206 @@ def test_ui_log_collection_property():
 
 
 # ---------------------------------------------------------------------------
+# chat workspace: rendering, operators, conversational follow-ups
+# ---------------------------------------------------------------------------
+
+class _FakeEvent:
+    def __init__(self, kind, message="", data=None):
+        self.kind = kind
+        self.message = message
+        self.data = data
+
+
+def test_chat_render_and_text_blocks():
+    from blender_artisan.bridge import chat
+
+    chat.reset_timeline()
+    chat.on_session_event(_FakeEvent("user", "Sculpt a creature blob"))
+    chat.on_session_event(_FakeEvent(
+        "tool", "mesh.create_organic",
+        data={"tool": "execute", "operation": "mesh.create_organic",
+              "arguments": {"operation": "mesh.create_organic"},
+              "ok": True, "duration_s": 0.5, "summary": "842 verts",
+              "payload": {"vertices": 842}}))
+    chat.on_stream_event({"type": "content", "text": "Working on it…"})
+    chat.render()
+
+    txt = bpy.data.texts.get("ArtisanChatLog")
+    assert txt is not None, "chat log text block missing"
+    body = txt.as_string()
+    assert "▌ You" in body and "Sculpt a creature blob" in body
+    assert "⚙ mesh.create_organic" in body and "0.5s" in body
+    assert "Working on it…" in body
+
+    # restored conversations reseed a readable timeline
+    chat.seed_from_messages([
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "old task\n\n[Scene context: x]"},
+        {"role": "assistant", "content": "did the thing"},
+        {"role": "tool", "tool_call_id": "c", "content": "{}"},
+    ])
+    chat.render()
+    body = txt.as_string()
+    assert "old task" in body
+    assert "[Scene context:" not in body  # stripped for display
+    assert "did the thing" in body
+
+
+def test_chat_operators_registered():
+    for op in ("open_chat", "chat_write", "chat_send", "chat_interrupt",
+               "chat_retry", "chat_restore"):
+        assert hasattr(bpy.ops.artisan, op), f"artisan.{op} not registered"
+
+
+def test_conversational_followup_in_blender():
+    """A full task followed by a conversational correction, over the real
+    tool runner, keeping one session and one project history."""
+    from blender_artisan.agent.session import (AgentSession, SessionConfig,
+                                               SessionState)
+    from blender_artisan.bridge.session_bridge import _make_tool_runner
+    from blender_artisan.llm.parsing import Completion, ToolCall
+
+    fresh_scene()
+    ctx, project_dir = make_ctx()
+
+    class FakeLLM:
+        def __init__(self, script):
+            self.script = list(script)
+            self.inflight = None
+
+        def submit(self, request):
+            self.inflight = request
+
+        def poll(self):
+            if self.inflight is None:
+                return None
+            self.inflight = None
+            item = self.script.pop(0)
+            return {"status": "done", "completion": item}
+
+        def cancel(self):
+            pass
+
+    def call(name, args, cid="c"):
+        return Completion(content=None,
+                          tool_calls=[ToolCall(id=cid, name=name, arguments=args)])
+
+    script = [
+        call("execute", {"operation": "mesh.create_organic",
+                         "parameters": {"name": "Guy", "seed": 3}}),
+        call("finish", {"success": True, "summary": "built"}),
+        call("sculpt" if False else "execute",
+             {"operation": "sculpt.local_deform",
+              "parameters": {"object": "Guy", "mode": "shrink",
+                             "center": [0.3, 0.4, 0], "radius": 0.3,
+                             "magnitude": 0.05}}),
+        call("finish", {"success": True, "summary": "jaw narrowed"}),
+    ]
+    events = []
+    session = AgentSession(
+        llm_runner=FakeLLM(script),
+        tool_runner=_make_tool_runner(ctx),
+        project=ctx.project,
+        namespace_counts=ctx.registry.namespaces(),
+        config=SessionConfig(approve_destructive=False),
+        vision=False,
+        scene_context=lambda: "selected: Guy (MESH)",
+    )
+    session.on_event = events.append
+    session.submit_task("Sculpt a guy")
+    steps = 0
+    while session.state != SessionState.DONE and steps < 200:
+        session.step()
+        steps += 1
+    assert session.state == SessionState.DONE
+
+    # conversational correction in the SAME session
+    result = session.send_message("Make the jaw narrower")
+    assert result == "submitted"
+    steps = 0
+    while session.state != SessionState.DONE and steps < 200:
+        session.step()
+        steps += 1
+    assert session.state == SessionState.DONE
+    assert session.result_summary == "jaw narrowed"
+
+    # context preserved: one system prompt, growing user turns
+    systems = [m for m in session.messages if m["role"] == "system"]
+    assert len(systems) == 1
+    users = [m["content"] for m in session.messages if m["role"] == "user"]
+    assert any("Make the jaw narrower" in u for u in users)
+    assert any("[Scene context: selected: Guy (MESH)]" in u for u in users)
+
+    # tool timeline events for every call
+    tool_events = [e for e in events if e.kind == "tool"]
+    assert len(tool_events) == 2
+    assert all(e.data["ok"] for e in tool_events)
+    assert all(isinstance(e.data["duration_s"], float) for e in tool_events)
+
+    # persistent conversation snapshot for recovery
+    ctx.project.save_conversation(session.messages, session.state.value)
+    ctx.project.save()
+    reloaded = ProjectState.load(project_dir)
+    assert reloaded.conversation and reloaded.conversation["messages"]
+
+
+def test_background_streaming_in_blender():
+    """BackgroundLLM streaming against a real local SSE server: deltas are
+    drained thread-safely and the final completion is intact."""
+    import http.server
+    import json as _json
+    import threading
+    import time
+
+    from blender_artisan.llm.client import BackgroundLLM, ChatRequest, LLMClient
+    from blender_artisan.llm.config import LLMConfig
+
+    class SSEHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for delta in ({"reasoning_content": "hmm"},
+                          {"content": "Hello "}, {"content": "from SSE"}):
+                self.wfile.write(("data: " + _json.dumps(
+                    {"choices": [{"delta": delta}]}) + "\n\n").encode())
+                self.wfile.flush()
+                time.sleep(0.01)
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), SSEHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}/v1"
+    try:
+        config = LLMConfig(base_url=url, model="fake", request_timeout_s=10,
+                           max_retries=0)
+        bg = BackgroundLLM(LLMClient(config))
+        bg.submit(ChatRequest(messages=[{"role": "user", "content": "hi"}]))
+        seen = []
+        deadline = time.time() + 10
+        result = None
+        while time.time() < deadline:
+            seen.extend(bg.poll_events())
+            result = bg.poll()
+            if result is not None:
+                break
+            time.sleep(0.02)
+        assert result and result["status"] == "done", result
+        assert result["completion"].content == "Hello from SSE"
+        assert result["completion"].reasoning == "hmm"
+        assert bg.saw_reasoning
+        assert any(e["type"] == "content" for e in seen)
+        bg.shutdown()
+    finally:
+        httpd.shutdown()
+
+
+# ---------------------------------------------------------------------------
 # end-to-end scripted agent session over the real tool runner
 # ---------------------------------------------------------------------------
 
@@ -433,6 +633,11 @@ def main():
     check("render_views", test_render_views)
     check("addon_register_unregister", test_addon_register_unregister)
     check("ui_log_collection_property", test_ui_log_collection_property)
+    check("chat_render_and_text_blocks", test_chat_render_and_text_blocks)
+    check("chat_operators_registered", test_chat_operators_registered)
+    check("conversational_followup_in_blender",
+          test_conversational_followup_in_blender)
+    check("background_streaming_in_blender", test_background_streaming_in_blender)
     check("scripted_agent_session", test_scripted_agent_session_end_to_end)
 
     failed = [name for name, ok, _ in RESULTS if not ok]

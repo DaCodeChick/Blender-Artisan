@@ -292,6 +292,83 @@ def step_shared_state():
 # the previous stage's delay has elapsed. (Registering all stages up front
 # with small first_intervals makes them fire back-to-back — the delays are
 # ignored as ordering, not as dependencies.)
+
+
+def step_open_chat():
+    """The open_chat operator must produce a Text Editor area showing the
+    chat log (Blender has no Python-registerable editor space type; the
+    Text Editor is the honest native vehicle)."""
+    result = bpy.ops.artisan.open_chat("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+    window = bpy.context.window_manager.windows[0]
+    areas = [a for a in window.screen.areas if a.type == "TEXT_EDITOR"]
+    assert areas, "no TEXT_EDITOR area after open_chat"
+    log_areas = [a for a in areas
+                 if a.spaces.active.text is not None
+                 and a.spaces.active.text.name == "ArtisanChatLog"]
+    assert log_areas, "no Text Editor showing ArtisanChatLog"
+    # push some timeline content so the screenshot shows real conversation
+    import sys as _sys
+    chat_mod = _sys.modules["blender_artisan.bridge.chat"]
+    from types import SimpleNamespace
+    chat_mod.reset_timeline()
+    chat_mod.on_session_event(SimpleNamespace(
+        kind="user", message="Sculpt a creature blob",
+        data=None))
+    chat_mod.on_session_event(SimpleNamespace(
+        kind="tool", message="mesh.create_organic",
+        data={"tool": "execute", "operation": "mesh.create_organic",
+              "arguments": {"operation": "mesh.create_organic"},
+              "ok": True, "duration_s": 0.42,
+              "summary": '{"vertices": 842}',
+              "payload": {"vertices": 842}}))
+    chat_mod.on_stream_event({"type": "content", "text": "Shaping the skull…"})
+    chat_mod.render()
+    body = bpy.data.texts["ArtisanChatLog"].as_string()
+    assert "Sculpt a creature blob" in body
+    assert "Shaping the skull…" in body
+
+
+def step_screenshot_chat():
+    window = bpy.context.window_manager.windows[0]
+    areas = [a for a in window.screen.areas if a.type == "TEXT_EDITOR"]
+    area = areas[0]
+    # the split strip is small; enlarge by carving space from the 3D view
+    view = next((a for a in window.screen.areas if a.type == "VIEW_3D"), None)
+    if view is not None and area.height < 300:
+        with bpy.context.temp_override(window=window, screen=window.screen,
+                                       area=view, region=view.regions[0]):
+            bpy.ops.screen.area_split(direction="VERTICAL", factor=0.35,
+                                      cursor=(0, 0))
+        # the new area defaults to VIEW_3D; convert it and drop the thin strip
+        new_area = window.screen.areas[-1]
+        if new_area.type == "VIEW_3D":
+            new_area.type = "TEXT_EDITOR"
+            new_area.spaces.active.text = bpy.data.texts["ArtisanChatLog"]
+            # assigning ``top`` forces the text body to redraw (5.3 quirk)
+            new_area.spaces.active.top = 0
+            areas = [a for a in window.screen.areas
+                     if a.type == "TEXT_EDITOR"]
+            area = max(areas, key=lambda a: a.height)
+    area.spaces.active.top = 0
+    area.spaces.active.show_region_ui = True
+    body = (area.spaces.active.text.as_string()
+            if area.spaces.active.text else "")
+    print(f"[gui-test] chat area text len={len(body)} "
+          f"has_content={'Sculpt a creature blob' in body}", flush=True)
+    assert "Sculpt a creature blob" in body, \
+        "enlarged chat area is not showing the log content"
+    _force_ui_redraw()  # panels register their category during layout
+    ui_region = next(r for r in area.regions if r.type == "UI")
+    with bpy.context.temp_override(window=window, area=area, region=ui_region):
+        ui_region.active_panel_category = "Artisan"
+    _force_ui_redraw()
+    path = os.path.join(SHOT_DIR, "chat_workspace.png")
+    bpy.ops.screen.screenshot(filepath=path)
+    assert os.path.exists(path) and os.path.getsize(path) > 10000, path
+    report["notes"].append(f"chat workspace screenshot: {path}")
+
+
 STAGES = [
     # (delay before stage runs, [(step name, fn), ...])
     (1.5, [("activate_artisan_tab", step_activate_artisan_tab)]),
@@ -305,8 +382,9 @@ STAGES = [
     (1.5, [("prefs_page_open", step_prefs_page_open),
            ("screenshot_prefs", step_screenshot_prefs),
            ("shared_state", step_shared_state)]),
+    (0.3, [("open_chat", step_open_chat),
+           ("screenshot_chat", step_screenshot_chat)]),
 ]
-
 
 def main():
     # heartbeat: proves app timers fire in this process

@@ -25,9 +25,12 @@ _session: Optional[AgentSession] = None
 _background: Optional[BackgroundLLM] = None
 _timer_registered = False
 _on_state_change: Optional[Callable[[], None]] = None
+_on_event: Optional[Callable[[object], None]] = None
+_on_stream_event: Optional[Callable[[dict], None]] = None
 _request_started_at: float = 0.0
 _tick_errors = 0
 _last_redraw = 0.0
+_last_persist = 0.0
 _MAX_TICK_ERRORS = 5
 
 
@@ -151,6 +154,18 @@ def set_state_listener(cb: Callable[[], None]) -> None:
     _on_state_change = cb
 
 
+def set_event_listener(cb: Optional[Callable[[object], None]]) -> None:
+    """Structured session events (chat timeline). Main thread only."""
+    global _on_event
+    _on_event = cb
+
+
+def set_stream_listener(cb: Optional[Callable[[dict], None]]) -> None:
+    """Streaming deltas drained from the inference worker (main thread)."""
+    global _on_stream_event
+    _on_stream_event = cb
+
+
 def get_session() -> Optional[AgentSession]:
     return _session
 
@@ -168,6 +183,18 @@ def start_session(task: str, objective: Optional[str] = None) -> AgentSession:
             SessionState.DONE, SessionState.FAILED, SessionState.CANCELLED):
         raise RuntimeError("A session is already running; cancel or finish it first")
 
+    session = _build_session()
+    session.project.new_revision(label=f"task:{task[:40]}")
+    session.project.save()
+    _wire_session(session)
+    _session = session
+    session.submit_task(task, objective=objective)
+    _ensure_timer()
+    return session
+
+
+def _build_session() -> AgentSession:
+    """Create a fresh AgentSession wired to live Blender services."""
     prefs = addon_prefs.get_prefs()
     config = prefs.to_llm_config()
     if not config.model:
@@ -204,7 +231,7 @@ def start_session(task: str, objective: Optional[str] = None) -> AgentSession:
                 return False
         return name == "checkpoint" and arguments.get("action") == "restore"
 
-    session = AgentSession(
+    return AgentSession(
         llm_runner=_background,
         tool_runner=_make_tool_runner(ctx),
         project=project,
@@ -212,27 +239,80 @@ def start_session(task: str, objective: Optional[str] = None) -> AgentSession:
         config=session_config,
         vision=prefs.supports_vision if prefs.supports_vision else False,
         destructive_check=destructive_check,
+        scene_context=scene_svc.selection_summary,
     )
-    session.project.new_revision(label=f"task:{task[:40]}")
-    session.project.save()
 
-    def on_event(event) -> None:
-        global _request_started_at
-        if event.kind == "state":
-            _request_started_at = time.time()
-        _log_to_ui(event.message, event.kind)
-        if _on_state_change:
-            try:
-                _on_state_change()
-            except Exception:  # noqa: BLE001 — surfaced, never swallowed
-                tb = traceback.format_exc(limit=3)
-                print(f"[Blender Artisan] UI state sync failed:\n{tb}", flush=True)
-                ui_log.push(f"UI state sync failed: {tb}", "error")
 
-    session.on_event = on_event
-    _session = session
-    session.submit_task(task, objective=objective)
+def send_user_message(text: str) -> str:
+    """Chat entry point: follow-up in the same session, or start a new one.
+
+    Returns 'queued' | 'submitted' | 'started'.
+    """
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("Empty message")
+    if _session is None:
+        start_session(text)
+        return "started"
+    if _session.state in (SessionState.DONE, SessionState.FAILED,
+                          SessionState.CANCELLED):
+        # continue the same conversation — context, objects, history intact
+        result = _session.send_message(text)
+        _ensure_timer()
+        return result
+    # running: the session itself queues it for the next request boundary
+    return _session.send_message(text)
+
+
+def interrupt_and_send(text: str) -> str:
+    """Cancel the in-flight request and send `text` as the next turn."""
+    text = (text or "").strip()
+    if _session is None:
+        return send_user_message(text)
+    result = _session.interrupt(text or None)
     _ensure_timer()
+    return result
+
+
+def retry_last() -> bool:
+    if _session is None:
+        return False
+    ok = _session.retry()
+    if ok:
+        _ensure_timer()
+    return ok
+
+
+def restore_saved_session() -> Optional[AgentSession]:
+    """Recover the last conversation from project state (IDLE, history
+    intact). Refuses to clobber a live session."""
+    global _session, _tick_errors
+    if _session is not None and _session.state not in (
+            SessionState.DONE, SessionState.FAILED, SessionState.CANCELLED):
+        raise RuntimeError("A session is already running")
+    prefs = addon_prefs.get_prefs()
+    project_dir = prefs.project_dir or default_project_dir()
+    project = ProjectState.load(project_dir)
+    saved = project.conversation
+    if not saved or not saved.get("messages"):
+        return None
+    _tick_errors = 0
+    try:
+        session = _build_session()
+    except RuntimeError:
+        # no model configured — can't continue a conversation anyway
+        return None
+    try:
+        session = AgentSession.from_saved(
+            saved, llm_runner=_background, tool_runner=session.tool_runner,
+            project=session.project, namespace_counts=session.namespace_counts,
+            config=session.config, vision=session.vision,
+            destructive_check=session.destructive_check,
+            scene_context=session.scene_context)
+    except (ValueError, KeyError, TypeError):
+        return None  # malformed snapshot: keep state, nothing restored
+    _wire_session(session)
+    _session = session
     return session
 
 
@@ -240,6 +320,50 @@ def _log_to_ui(message: str, kind: str = "log") -> None:
     """All UI log writes funnel through ui_log (thread-safe, bounded,
     CollectionProperty-correct). No silent exception swallowing here."""
     ui_log.push(message, kind)
+
+
+def _wire_session(session: AgentSession) -> None:
+    """Attach event plumbing: UI log, state listener, chat timeline, and
+    conversation persistence (throttled)."""
+    global _request_started_at, _last_persist
+
+    def on_event(event) -> None:
+        global _request_started_at, _last_persist
+        if event.kind == "state":
+            _request_started_at = time.time()
+        _log_to_ui(event.message, event.kind)
+        if _on_state_change is not None:
+            try:
+                _on_state_change()
+            except Exception:  # noqa: BLE001 — surfaced, never swallowed
+                tb = traceback.format_exc(limit=3)
+                print(f"[Blender Artisan] UI state sync failed:\n{tb}", flush=True)
+                ui_log.push(f"UI state sync failed: {tb}", "error")
+        if _on_event is not None:
+            try:
+                _on_event(event)
+            except Exception:  # noqa: BLE001
+                tb = traceback.format_exc(limit=3)
+                print(f"[Blender Artisan] chat listener failed:\n{tb}", flush=True)
+                ui_log.push(f"Chat listener failed: {tb}", "error")
+        # persist conversation for recovery (throttled; always on boundaries)
+        if event.kind in ("user", "assistant", "tool", "error", "finish") \
+                or event.kind == "state":
+            now = time.time()
+            terminal = event.kind in ("finish", "error")
+            if terminal or now - _last_persist > 2.0:
+                _last_persist = now
+                try:
+                    session.project.save_conversation(
+                        session.messages, session.state.value,
+                        extra={"iterations": session.iterations,
+                               "tool_calls": session.tool_calls,
+                               "result_summary": session.result_summary})
+                    session.project.save()
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
+
+    session.on_event = on_event
 
 
 def _tick() -> float | None:
@@ -250,6 +374,7 @@ def _tick() -> float | None:
         _timer_registered = False
         return None
     try:
+        _drain_stream_events()
         more = session.step()
         _tick_errors = 0
     except Exception as exc:  # noqa: BLE001
@@ -277,6 +402,20 @@ def _tick() -> float | None:
         return None
     _maybe_redraw_while_requesting(session)
     return 0.05
+
+
+def _drain_stream_events() -> None:
+    """Move streaming deltas from the worker thread's queue to the UI
+    (main thread only). Never raises into the timer."""
+    if _background is None or _on_stream_event is None:
+        return
+    try:
+        for event in _background.poll_events():
+            _on_stream_event(event)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        ui_log.push(f"stream UI update failed: {traceback.format_exc(limit=3)}",
+                    "error")
 
 
 def _finish_session(session: AgentSession) -> None:
@@ -362,9 +501,16 @@ def shutdown() -> None:
     _session = None
 
 
+def get_background() -> Optional[BackgroundLLM]:
+    return _background
+
+
 def register():
     pass
 
 
 def unregister():
     shutdown()
+    global _on_event, _on_stream_event
+    _on_event = None
+    _on_stream_event = None

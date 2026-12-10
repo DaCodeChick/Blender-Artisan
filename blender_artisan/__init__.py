@@ -32,6 +32,7 @@ try:
     from . import core, engine, llm, agent  # noqa: F401,E402
     from .bridge import (  # noqa: E402,F401
         addon_prefs,
+        chat,
         register_ops,
         session_bridge,
         ui,
@@ -58,6 +59,7 @@ def register():
         session_bridge.shutdown()
     addon_prefs.register()
     ui.register()
+    chat.register()
     register_ops.register_all()
     session_bridge.register()
     _registered = True
@@ -69,6 +71,7 @@ def unregister():
     session_bridge.shutdown()
     session_bridge.unregister()
     register_ops.unregister()
+    chat.unregister()
     ui.unregister()
     addon_prefs.unregister()
     _registered = False

@@ -103,6 +103,35 @@ of truth.
 
 ## Running a task
 
+### Chat workspace (conversational)
+
+Press **Open Chat** in the sidebar. Because Blender's Python API cannot
+register a new editor space type (that lives in C), the chat rides on a
+**Text Editor area** split off from the timeline/3D view — an honest
+native alternative, not a custom space type. It gives native scrolling,
+multiline input, and zero third-party dependencies.
+
+- The conversation timeline shows your messages, assistant replies
+  (streamed live as tokens arrive), reasoning when the endpoint exposes
+  it (never synthesized — the UI says when it is unavailable), tool
+  calls with arguments/duration/results, approval prompts, and errors.
+- A sidebar **Artisan Chat** panel (Text Editor N-panel) provides
+  Write / Send / Interrupt / Retry / Pause / Resume / Cancel, verbose
+  tool-payload toggle, and **Restore** (reloads the saved conversation
+  from `project.json` after a crash or addon reload).
+- Follow-ups keep the full context: scene inventory, selection, object
+  identities, constraints, and the whole operation history — no restart
+  per message. "Make the jaw narrower." or "Undo the last
+  deformation." continue the same session. Messages sent during an
+  active request are queued (or use **Interrupt** to preempt).
+- The header shows model, reasoning effort, state, elapsed time,
+  iteration count, estimated context usage, and current activity.
+- Streaming is standard SSE from any OpenAI-compatible endpoint; all
+  provider-specific parsing lives in `llm/streaming.py` behind the same
+  `LLMClient` adapter.
+
+### Sidebar (status surface)
+
 1. Type a modeling task in the Artisan panel, press **Start Task**.
 2. The agent observes the scene, discovers operations, reads schemas, and
    executes them step by step. Watch the log.
@@ -135,9 +164,11 @@ reproducible.
 Pure-python suite (no Blender needed):
 
 ```bash
-uv run pytest          # 78 tests: validation, registry, engine math,
-                       # LLM parsing/recovery, HTTP client, project state,
-                       # agent session state machine (fakes), approvals
+uv run pytest          # 114 tests: validation, registry, engine math,
+                       # LLM parsing/recovery, HTTP client, streaming
+                       # (SSE framing, fragmentation, cancel), project
+                       # state, agent session + conversational
+                       # follow-ups, chat renderer
 ```
 
 Blender integration suite (headless, real Blender):
@@ -175,8 +206,8 @@ it. Screenshots land in a temp dir reported at the end of the run.
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 78 pure tests, all 12 headless Blender integration checks, and all
-  14 GUI verification steps pass.
+- All 114 pure tests, all 16 headless Blender integration checks, and all
+  16 GUI verification steps pass.
 - Addon registers/unregisters cleanly inside Blender (panel, operators,
   scene properties, preferences).
 - UI logging is centralized in `bridge/ui_log.py`: thread-safe queue on
@@ -195,13 +226,22 @@ it. Screenshots land in a temp dir reported at the end of the run.
   session timer.
 - Checkpoints are real blend files; restore rolls the scene back exactly.
 - Diagnostic renders (front/three-quarter/etc.) render headlessly.
+- Conversational sessions work end-to-end in a real Blender window:
+  task → tool timeline → follow-up correction, with SSE streaming
+  (verified against a scripted local OpenAI-compatible SSE server),
+  conversation persistence in `project.json`, and restore after reload.
+- Chat rendering note: Blender 5.3 only repaints a Text Editor body when
+  `SpaceTextEditor.top` is assigned; `bridge/chat.py` uses that for both
+  display refresh and scrollback-aware autoscroll.
 
 ### Known limitations
 
 - Live GUI session against a real inference server has not been exercised
-  in CI here (needs a running endpoint); the client is covered against a
-  local fake OpenAI-compatible server. The configuration UI is verified in
-  a real Blender GUI window with an isolated profile (run_gui_tests.sh).
+  in CI here (needs a running endpoint); streaming and completion are
+  covered against a local scripted OpenAI-compatible SSE server, which
+  proves wire-format compatibility but *not* real-model compatibility.
+  The configuration UI and chat workspace are verified in a real Blender
+  GUI window with an isolated profile (run_gui_tests.sh).
 - No reference-image system yet (Milestone 2): entity/reference tracking
   fields exist in project state, but image ingestion is not implemented.
 - Wireframe/clay render modes, silhouette comparison, and landmark metrics
@@ -218,5 +258,4 @@ it. Screenshots land in a temp dir reported at the end of the run.
    proportional landmark protection, mirrored deformation.
 3. Silhouette + landmark comparison against references; objective
    evaluation deltas driving the correction loop.
-4. Streaming inference display and richer conversation UI.
-5. Hard-surface ops: parametric extrusion/inset/boolean construction set.
+4. Hard-surface ops: parametric extrusion/inset/boolean construction set.

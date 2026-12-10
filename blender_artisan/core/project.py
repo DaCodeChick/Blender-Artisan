@@ -110,6 +110,9 @@ class ProjectState:
         self.evaluations: List[dict] = []
         self.checkpoints: List[dict] = []
         self.current_revision: Optional[str] = None
+        # last conversation snapshot for recovery after reopen/reload.
+        # Messages only — never API keys or transport payloads.
+        self.conversation: Optional[dict] = None
         self.path = os.path.join(project_dir, "project.json")
 
     # -- persistence -------------------------------------------------------
@@ -127,6 +130,7 @@ class ProjectState:
             "evaluations": self.evaluations,
             "checkpoints": self.checkpoints,
             "current_revision": self.current_revision,
+            "conversation": self.conversation,
         }
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -153,6 +157,8 @@ class ProjectState:
         state.evaluations = payload.get("evaluations", [])
         state.checkpoints = payload.get("checkpoints", [])
         state.current_revision = payload.get("current_revision")
+        conversation = payload.get("conversation")
+        state.conversation = conversation if isinstance(conversation, dict) else None
         state.path = path
         return state
 
@@ -257,6 +263,22 @@ class ProjectState:
                 del self.checkpoints[i]
                 return True
         return False
+
+    # -- conversation persistence --------------------------------------------
+
+    def save_conversation(self, messages: List[dict], state: str = "",
+                          extra: Optional[dict] = None) -> None:
+        snapshot = {
+            "messages": messages,
+            "state": state,
+            "saved_at": _now(),
+        }
+        if extra:
+            snapshot.update(extra)
+        self.conversation = snapshot
+
+    def clear_conversation(self) -> None:
+        self.conversation = None
 
     # -- summaries for agent context --------------------------------------------------
 

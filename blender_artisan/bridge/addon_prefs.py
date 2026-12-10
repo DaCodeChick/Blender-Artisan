@@ -36,6 +36,14 @@ class ArtisanPreferences(bpy.types.AddonPreferences):
         description="Enable only if the served model actually accepts images")
     supports_reasoning_effort: BoolProperty(name="Supports reasoning effort", default=False)
     reasoning_effort: StringProperty(name="Reasoning effort", default="")
+    supports_streaming: BoolProperty(
+        name="Supports streaming (SSE)", default=True,
+        description="Use incremental SSE streaming for live output; "
+                    "disable if the endpoint mishandles stream=true")
+    stream_include_usage: BoolProperty(
+        name="Request usage in stream (include_usage)", default=False,
+        description="Send stream_options.include_usage — some strict "
+                    "endpoints reject unknown options")
 
     # generation
     context_window: IntProperty(name="Context window", default=8192, min=512, max=1048576)
@@ -65,6 +73,8 @@ class ArtisanPreferences(bpy.types.AddonPreferences):
             supports_vision=self.supports_vision,
             supports_reasoning_effort=self.supports_reasoning_effort,
             reasoning_effort=self.reasoning_effort,
+            supports_streaming=self.supports_streaming,
+            stream_include_usage=self.stream_include_usage,
             request_timeout_s=self.request_timeout,
         )
 
@@ -93,6 +103,9 @@ def draw_config_ui(layout, prefs: "ArtisanPreferences") -> None:
     box.prop(prefs, "supports_json_mode")
     box.prop(prefs, "supports_vision")
     box.prop(prefs, "supports_reasoning_effort")
+    box.prop(prefs, "supports_streaming")
+    if prefs.supports_streaming:
+        box.prop(prefs, "stream_include_usage")
     if prefs.supports_reasoning_effort:
         box.prop(prefs, "reasoning_effort")
     cap_note = box.row()

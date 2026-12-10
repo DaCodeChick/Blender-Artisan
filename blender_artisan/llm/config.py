@@ -28,6 +28,9 @@ class LLMConfig:
     supports_vision: bool = False
     supports_reasoning_effort: bool = False
     reasoning_effort: str = ""                   # e.g. "low"|"medium"|"high"|""
+    supports_streaming: bool = True              # SSE streaming when available
+    stream_include_usage: bool = False           # send stream_options.include_usage
+                                                 # (strict endpoints reject it)
     # behavior
     request_timeout_s: float = 180.0
     connect_timeout_s: float = 10.0

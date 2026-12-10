@@ -35,6 +35,9 @@ class Completion:
     recovered: bool = False          # True if we had to repair malformed output
     recovery_note: Optional[str] = None
     usage: dict = field(default_factory=dict)
+    # Reasoning text only when the endpoint actually exposed it (streaming
+    # deltas or message.reasoning_content/reasoning). Never synthesized.
+    reasoning: Optional[str] = None
 
 
 def parse_chat_response(response_json: dict, config: LLMConfig) -> Completion:
@@ -55,6 +58,21 @@ def parse_chat_response(response_json: dict, config: LLMConfig) -> Completion:
 
     tool_calls = _parse_native_tool_calls(message.get("tool_calls"))
 
+    # non-streaming reasoning exposure (DeepSeek/OpenRouter style fields)
+    reasoning = None
+    for key in ("reasoning_content", "reasoning"):
+        val = message.get(key)
+        if isinstance(val, str) and val:
+            reasoning = val
+            break
+    if reasoning is None:
+        summary = message.get("reasoning_summary")
+        if isinstance(summary, list):
+            parts = [p.get("text", "") for p in summary
+                     if isinstance(p, dict) and isinstance(p.get("text"), str)]
+            joined = "".join(parts)
+            reasoning = joined or None
+
     if not tool_calls and content:
         recovered_calls, note = _recover_tool_calls_from_content(content)
         if recovered_calls:
@@ -65,6 +83,7 @@ def parse_chat_response(response_json: dict, config: LLMConfig) -> Completion:
                 recovered=True,
                 recovery_note=note,
                 usage=response_json.get("usage") or {},
+                reasoning=reasoning,
             )
 
     return Completion(
@@ -72,6 +91,7 @@ def parse_chat_response(response_json: dict, config: LLMConfig) -> Completion:
         tool_calls=tool_calls,
         finish_reason=finish_reason,
         usage=response_json.get("usage") or {},
+        reasoning=reasoning,
     )
 
 
