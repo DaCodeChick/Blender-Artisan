@@ -224,3 +224,6 @@ __marimo__/
 
 # Artisan project state
 .artisan/
+
+.DS_Store
+
