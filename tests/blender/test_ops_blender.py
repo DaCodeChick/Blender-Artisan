@@ -380,6 +380,38 @@ def test_chat_operators_registered():
     for op in ("open_chat", "chat_write", "chat_send", "chat_interrupt",
                "chat_retry", "chat_restore"):
         assert hasattr(bpy.ops.artisan, op), f"artisan.{op} not registered"
+    # the placement override must exist on the operator and the scene props
+    rna = bpy.ops.artisan.open_chat.get_rna_type()
+    assert "placement" in [p.identifier for p in rna.properties]
+
+
+def test_open_chat_fallback_without_window():
+    """Placement failure must degrade gracefully, never crash.
+
+    Blender 5.3 background mode still exposes a virtual screen, but its
+    area geometry never settles after a split (rects stay 0x0), so the
+    placement verification must time out cleanly instead of hanging or
+    raising. (Correct on-screen positioning is verified in the GUI suite
+    — headless cannot prove it.)
+    """
+    from blender_artisan.bridge import chat as chat_mod
+    area, _space = chat_mod.find_chat_area()
+    assert area is None, "unexpected pre-existing chat area"
+    result = bpy.ops.artisan.open_chat("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+    assert chat_mod._pending_placement is not None, \
+        "open_chat did not schedule placement verification"
+    # force the settle-timeout path: geometry never settles headlessly
+    chat_mod._PLACEMENT_TIMEOUT_S = 0.0
+    chat_mod._placement_tick()
+    assert chat_mod._pending_placement is None, "tick did not clean up"
+    # no half-created chat area, no crash on repeated invocation
+    assert chat_mod.find_chat_area()[0] is None
+    result = bpy.ops.artisan.open_chat("EXEC_DEFAULT", placement="REUSE")
+    assert result == {"FINISHED"}, result
+    chat_mod._PLACEMENT_TIMEOUT_S = 0.0
+    chat_mod._placement_tick()
+    assert chat_mod.find_chat_area()[0] is None
 
 
 def test_conversational_followup_in_blender():
@@ -635,6 +667,8 @@ def main():
     check("ui_log_collection_property", test_ui_log_collection_property)
     check("chat_render_and_text_blocks", test_chat_render_and_text_blocks)
     check("chat_operators_registered", test_chat_operators_registered)
+    check("open_chat_fallback_without_window",
+          test_open_chat_fallback_without_window)
     check("conversational_followup_in_blender",
           test_conversational_followup_in_blender)
     check("background_streaming_in_blender", test_background_streaming_in_blender)

@@ -23,6 +23,7 @@ import bpy
 
 from ..agent import chat_render
 from ..agent.session import SessionState
+from ..core import placement as placement_rules
 from . import addon_prefs, session_bridge
 
 LOG_TEXT_NAME = "ArtisanChatLog"
@@ -142,28 +143,54 @@ def get_input_text() -> bpy.types.Text:
 # rendering (main-thread timer)
 # ---------------------------------------------------------------------------
 
-def _find_log_area():
-    window = (bpy.context.window_manager.windows[0]
-              if bpy.context.window_manager.windows else None)
-    if window is None:
-        return None, None
-    for area in window.screen.areas:
-        if area.type == "TEXT_EDITOR":
+def _iter_windows():
+    try:
+        return list(bpy.context.window_manager.windows)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def find_chat_area():
+    """Find an existing Artisan Chat area in any open window.
+
+    A chat area is a Text Editor whose active text datablock is the
+    conversation log or the message input. Returns ``(area, space)`` or
+    ``(None, None)``. This is what prevents duplicate chat editors: every
+    entry point (button, operator, restore) reuses the first chat area
+    it finds instead of creating another one.
+    """
+    for window in _iter_windows():
+        for area in window.screen.areas:
+            if area.type != "TEXT_EDITOR":
+                continue
             space = area.spaces.active
-            if space.text is not None and space.text.name == LOG_TEXT_NAME:
+            if space is not None and space.text is not None \
+                    and space.text.name in (LOG_TEXT_NAME, INPUT_TEXT_NAME):
+                return area, space
+    return None, None
+
+
+def _find_log_area():
+    """Backwards-compatible alias: the area showing the log text."""
+    for window in _iter_windows():
+        for area in window.screen.areas:
+            if area.type != "TEXT_EDITOR":
+                continue
+            space = area.spaces.active
+            if space is not None and space.text is not None \
+                    and space.text.name == LOG_TEXT_NAME:
                 return area, space
     return None, None
 
 
 def _find_visible_text_area():
-    window = (bpy.context.window_manager.windows[0]
-              if bpy.context.window_manager.windows else None)
-    if window is None:
-        return None, None
-    for area in window.screen.areas:
-        if area.type == "TEXT_EDITOR":
-            return area, area.spaces.active
-    return None, None
+    """A Text Editor the user is looking at — but only ever a chat area.
+
+    Unrelated Text Editors showing user work are never adopted by the
+    chat; ``None`` means "no chat area visible".
+    """
+    area, space = find_chat_area()
+    return area, space
 
 
 # scroll state: the last ``top`` line we set ourselves. If the user
@@ -372,69 +399,230 @@ class TEXT_EDITOR_PT_artisan_chat(bpy.types.Panel):
 # ---------------------------------------------------------------------------
 
 def _text_areas():
-    window = (bpy.context.window_manager.windows[0]
-              if bpy.context.window_manager.windows else None)
+    out = []
+    for window in _iter_windows():
+        out.extend(a for a in window.screen.areas if a.type == "TEXT_EDITOR")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# placement (area_split semantics verified against Blender 5.3.1 source and
+# empirically — see core/placement.py)
+# ---------------------------------------------------------------------------
+
+_PLACEMENT_TICK_INTERVAL = 0.1
+_PLACEMENT_TIMEOUT_S = 5.0
+_pending_placement: Optional[dict] = None
+
+
+def _find_viewport():
+    """The 'active' 3D Viewport: the largest VIEW_3D area of any window."""
+    best, best_window = None, None
+    for window in _iter_windows():
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D" and area.width * area.height > 0:
+                if best is None or area.width * area.height > \
+                        best.width * best.height:
+                    best, best_window = area, window
+    return best, best_window
+
+
+def _area_by_pointer(window, pointer):
+    for area in window.screen.areas:
+        if area.as_pointer() == pointer:
+            return area
+    return None
+
+
+def _placement_tick():
+    """Main-thread verification tick.
+
+    ``area_split`` reports the new area's rect as (0, 0, 0, 0) until the
+    layout settles asynchronously, so the conversion + side verification
+    happens here, on later ticks, using real geometry — never area-list
+    ordering or hardcoded coordinates.
+    """
+    global _pending_placement
+    p = _pending_placement
+    if p is None:
+        return None
+    from . import ui_log
+
+    window = bpy.context.window_manager.windows[p["window_index"]] \
+        if p["window_index"] < len(bpy.context.window_manager.windows) \
+        else None
     if window is None:
-        return []
-    return [a for a in window.screen.areas if a.type == "TEXT_EDITOR"]
+        ui_log.push("chat placement failed: window closed", "error")
+        _pending_placement = None
+        return None
+    area = _area_by_pointer(window, p["area_ptr"])
+    if area is None or area.width <= 0 or area.height <= 0:
+        if time.time() - p["started_at"] > _PLACEMENT_TIMEOUT_S:
+            ui_log.push("chat placement failed: Blender did not settle "
+                        "the new area layout", "error")
+            _pending_placement = None
+            return None
+        return _PLACEMENT_TICK_INTERVAL
+
+    # geometry has settled — convert and verify the actual side
+    area.type = "TEXT_EDITOR"
+    space = area.spaces.active
+    space.text = get_log_text()
+    space.show_region_ui = True
+    mark_dirty()
+
+    viewport = _area_by_pointer(window, p["viewport_ptr"])
+    side = None
+    if viewport is not None and viewport.width > 0:
+        side = placement_rules.classify_side(
+            (area.x, area.y, area.width, area.height),
+            (viewport.x, viewport.y, viewport.width, viewport.height))
+        if side != p["side"]:
+            side = _repair_side(window, area, viewport, p["side"])
+    _pending_placement = None
+    if side == p["side"]:
+        ui_log.push(f"Artisan Chat opened {p['side'].lower()} of the "
+                    f"viewport", "info")
+    else:
+        ui_log.push(f"Artisan Chat opened, but landed on an unexpected "
+                    f"side ({side or 'unknown'} instead of {p['side']}); "
+                    f"drag its boundary to adjust", "warn")
+    return None
+
+
+def _repair_side(window, chat_area, viewport, want):
+    """Best-effort fix when the split landed on the wrong side.
+
+    ``area_swap`` exchanges the *spaces* of the two areas adjacent to a
+    boundary cursor (geometry unchanged), which moves the chat to the
+    other slot. Returns the resulting side, or None on failure.
+    """
+    from . import ui_log
+    a = (chat_area.x, chat_area.y, chat_area.width, chat_area.height)
+    v = (viewport.x, viewport.y, viewport.width, viewport.height)
+    cursor = placement_rules.boundary_cursor(a, v)
+    if cursor is None:
+        return None
+    try:
+        with bpy.context.temp_override(window=window, screen=window.screen,
+                                       area=viewport,
+                                       region=viewport.regions[0]):
+            result = bpy.ops.screen.area_swap(cursor=cursor)
+    except Exception as exc:  # noqa: BLE001
+        ui_log.push(f"chat placement repair failed: {exc}", "warn")
+        return None
+    if result != {"FINISHED"}:
+        return None
+    return placement_rules.classify_side(
+        (chat_area.x, chat_area.y, chat_area.width, chat_area.height),
+        (viewport.x, viewport.y, viewport.width, viewport.height))
 
 
 class ARTISAN_OT_open_chat(bpy.types.Operator):
     bl_idname = "artisan.open_chat"
     bl_label = "Open Artisan Chat"
-    bl_description = ("Open (or create) a Text Editor area showing the "
-                      "Artisan Chat conversation")
+    bl_description = ("Open (or reuse) the Artisan Chat editor, placed "
+                      "according to the Chat Placement preference")
+
+    placement: bpy.props.EnumProperty(
+        name="Placement", default="DEFAULT",
+        description="Override the Chat Placement preference for this open",
+        items=[("DEFAULT", "Use Preference", "", 0),
+               ("LEFT", "Left of Viewport", "", 1),
+               ("RIGHT", "Right of Viewport", "", 2),
+               ("BOTTOM", "Bottom of Viewport", "", 3),
+               ("REUSE", "Reuse Existing",
+                "Only reuse an already-open chat", 4)])
 
     def execute(self, context):
-        window = context.window_manager.windows[0]
-        area, space = _find_log_area()
-        if area is None:
-            areas = _text_areas()
-            if areas:
-                area = areas[0]
-                space = area.spaces.active
-            else:
-                area = self._create_text_area(context, window)
-                if area is None:
-                    self.report({"ERROR"},
-                                "Could not create a Text Editor area; "
-                                "split a window manually and rerun")
-                    return {"CANCELLED"}
-                space = area.spaces.active
-        space.text = get_log_text()
-        area.spaces.active.show_region_ui = True
-        mark_dirty()
+        global _pending_placement
+        from . import ui_log
+
+        windows = list(bpy.context.window_manager.windows)
+        if not windows:
+            self.report({"ERROR"}, "No Blender window is open")
+            return {"CANCELLED"}
+        window = windows[0]
+
+        # 1. prefer reusing an existing chat — never duplicate
+        area, space = find_chat_area()
+        if area is not None:
+            space.text = get_log_text()
+            space.show_region_ui = True
+            mark_dirty()
+            return {"FINISHED"}
+
+        # 2. resolve placement (operator prop > scene override > preference)
+        want = self.placement
+        if want == "DEFAULT":
+            override = getattr(getattr(context.scene, "artisan", None),
+                               "chat_placement_override", "DEFAULT")
+            want = override if override != "DEFAULT" else "DEFAULT"
+        if want == "DEFAULT":
+            try:
+                want = addon_prefs.get_prefs().chat_placement
+            except RuntimeError:
+                want = "LEFT"
+        if want == "REUSE":
+            self.report({"INFO"},
+                        "No open Artisan Chat to reuse — opening with the "
+                        "default Left placement")
+            want = "LEFT"
+
+        # 3. create a new area next to the 3D viewport
+        viewport, vp_window = _find_viewport()
+        if viewport is None:
+            self.report({"ERROR"},
+                        "No 3D Viewport area found to place the chat next "
+                        "to; open one manually or move an existing Text "
+                        "Editor area")
+            return {"CANCELLED"}
+        try:
+            width_pct = addon_prefs.get_prefs().chat_width_pct
+            height_pct = addon_prefs.get_prefs().chat_height_pct
+        except RuntimeError:
+            width_pct = placement_rules.DEFAULT_WIDTH_PCT
+            height_pct = placement_rules.DEFAULT_HEIGHT_PCT
+        direction, factor = placement_rules.split_params(
+            want, width_pct, height_pct)
+
+        window_index = windows.index(vp_window)
+        vp_window = windows[window_index]
+        before = {a.as_pointer() for a in vp_window.screen.areas}
+        try:
+            with bpy.context.temp_override(
+                    window=vp_window, screen=vp_window.screen,
+                    area=viewport, region=viewport.regions[0]):
+                result = bpy.ops.screen.area_split(
+                    direction=direction, factor=factor, cursor=(0, 0))
+        except Exception as exc:  # noqa: BLE001
+            self.report({"ERROR"}, f"area_split failed: {exc}")
+            return {"CANCELLED"}
+        # area_split returns FINISHED even when the split is refused, so
+        # the only reliable success signal is a genuinely new area
+        new_area = next((a for a in vp_window.screen.areas
+                         if a.as_pointer() not in before), None)
+        if result != {"FINISHED"} or new_area is None:
+            self.report(
+                {"ERROR"},
+                "Blender refused to split the viewport (it may be too "
+                "small to divide); enlarge it or rearrange the layout, "
+                "then try again")
+            ui_log.push("chat placement failed: viewport split refused",
+                        "error")
+            return {"CANCELLED"}
+
+        _pending_placement = {
+            "area_ptr": new_area.as_pointer(),
+            "viewport_ptr": viewport.as_pointer(),
+            "window_index": window_index,
+            "side": want,
+            "started_at": time.time(),
+        }
+        if not bpy.app.timers.is_registered(_placement_tick):
+            bpy.app.timers.register(_placement_tick,
+                                    first_interval=_PLACEMENT_TICK_INTERVAL)
         return {"FINISHED"}
-
-    @staticmethod
-    def _create_text_area(context, window):
-        """Split an existing area and convert the new one to a Text Editor.
-
-        Blender's Python API cannot register new editor space types, so the
-        chat workspace rides on the native Text Editor.
-        """
-        screen = window.screen
-        # prefer splitting the timeline/dopesheet strip; else the 3D view
-        target = None
-        for a in screen.areas:
-            if a.type in ("DOPESHEET_EDITOR", "TIMELINE"):
-                target = a
-                break
-        if target is None:
-            target = next((a for a in screen.areas
-                           if a.type == "VIEW_3D"), None)
-        if target is None or not target.regions:
-            return None
-        before = len(screen.areas)
-        with bpy.context.temp_override(window=window, screen=screen,
-                                       area=target, region=target.regions[0]):
-            result = bpy.ops.screen.area_split(direction="VERTICAL",
-                                               factor=0.6, cursor=(0, 0))
-        if result != {"FINISHED"} or len(screen.areas) <= before:
-            return None
-        new_area = screen.areas[-1]
-        new_area.type = "TEXT_EDITOR"
-        return new_area
 
 
 class ARTISAN_OT_chat_write(bpy.types.Operator):
@@ -448,10 +636,23 @@ class ARTISAN_OT_chat_write(bpy.types.Operator):
             bpy.ops.artisan.open_chat()
             area, space = _find_visible_text_area()
         if area is None:
-            self.report({"ERROR"}, "No Text Editor area available")
-            return {"CANCELLED"}
+            # placement is asynchronous: retry shortly so the user sees the
+            # input box as soon as the area settles
+            if not bpy.app.timers.is_registered(_deferred_show_input):
+                bpy.app.timers.register(_deferred_show_input,
+                                        first_interval=0.5)
+            return {"FINISHED"}
         space.text = get_input_text()
         return {"FINISHED"}
+
+
+def _deferred_show_input():
+    """Show the input box once an asynchronously created chat settles."""
+    area, space = _find_visible_text_area()
+    if space is not None:
+        space.text = get_input_text()
+        return None
+    return 0.5
 
 
 class ARTISAN_OT_chat_send(bpy.types.Operator):

@@ -6,7 +6,8 @@ import threading
 import time
 
 import bpy
-from bpy.props import (BoolProperty, CollectionProperty, IntProperty, StringProperty)
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
+                       IntProperty, StringProperty)
 
 from ..agent.session import SessionState
 from . import addon_prefs, session_bridge, ui_log
@@ -40,6 +41,17 @@ class ArtisanSceneProps(bpy.types.PropertyGroup):
     chat_verbose: BoolProperty(
         name="Verbose tool details", default=False,
         description="Show full structured payloads for tool calls in chat")
+    chat_placement_override: EnumProperty(
+        name="Chat placement override", default="DEFAULT",
+        description="Placement used by the sidebar Open Chat button; "
+                    "'Use Preference' follows the Chat Placement setting "
+                    "in the configuration",
+        items=[("DEFAULT", "Use Preference", "", 0),
+               ("LEFT", "Left", "Left of the 3D Viewport", 1),
+               ("RIGHT", "Right", "Right of the 3D Viewport", 2),
+               ("BOTTOM", "Bottom", "Beneath the 3D Viewport", 3),
+               ("REUSE", "Reuse", "Reuse an existing chat, create none",
+                4)])
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +110,8 @@ class VIEW3D_PT_artisan(bpy.types.Panel):
         row.operator("artisan.open_chat", icon="TEXT", text="Open Chat")
         row.operator("artisan.save_checkpoint", icon="FAKE_USER_ON",
                      text="Checkpoint")
+        row = layout.row(align=True)
+        row.prop(props, "chat_placement_override", text="Place")
 
         # status + log
         layout.separator()

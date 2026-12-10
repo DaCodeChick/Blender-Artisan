@@ -130,6 +130,36 @@ multiline input, and zero third-party dependencies.
   provider-specific parsing lives in `llm/streaming.py` behind the same
   `LLMClient` adapter.
 
+#### Chat placement
+
+The **Chat Placement** preference (Configuration → Chat Workspace, also
+in the sidebar's Model Configuration section) chooses where Open Chat
+puts a *new* chat area:
+
+| Option | Result |
+|---|---|
+| **Left of Viewport** (default) | vertical column left of the 3D viewport, ~28% of its width |
+| **Right of Viewport** | vertical column right of the viewport |
+| **Bottom of Viewport** | horizontal area beneath the viewport, ~30% of its height |
+| **Reuse Existing** | reuse an open chat; fall back to Left when none exists |
+
+Chat Width (%)/Chat Height (%) are configurable (10–50%; Blender's split
+operator cannot give a newly created area more than half of its source).
+A small **Place** dropdown in the sidebar overrides the preference for a
+single open. Placement applies only when creating a new area — an already
+open chat is always reused (never duplicated, never moved), and manual
+resizes are respected. The chat area and its log are ordinary Blender
+data, so `.blend`/workspace persistence carries them across project
+reopens and addon reloads; reopening reconnects instead of duplicating.
+
+Implementation note: Blender 5.3's `area_split` ignores its `cursor`
+argument and always gives the new area the minority side (`factor` picks
+the split point; >0.5 places it right/below). `core/placement.py`
+encodes the verified mapping, and `bridge/chat.py` verifies the *actual*
+area rectangles from a main-thread tick (split geometry settles
+asynchronously) instead of assuming a side — with an `area_swap`
+repair path and an honest log message if the layout misbehaves.
+
 ### Sidebar (status surface)
 
 1. Type a modeling task in the Artisan panel, press **Start Task**.
@@ -189,7 +219,9 @@ scripted end-to-end agent session over the real tool runner.
 GUI verification suite (real Blender GUI window, isolated user config):
 
 ```bash
-./tests/run_gui_tests.sh   # or: BLENDER_USER_CONFIG=$(mktemp -d) blender --factory-startup --python tests/blender/test_gui_ui.py
+./tests/run_gui_tests.sh          # config UI, probe feedback, chat workspace
+./tests/run_gui_placement_tests.sh  # chat placement: left/right/bottom,
+                                    # reuse, reload, project reopen
 ```
 
 Installs the addon into the isolated profile's addons directory exactly
@@ -206,8 +238,9 @@ it. Screenshots land in a temp dir reported at the end of the run.
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 114 pure tests, all 16 headless Blender integration checks, and all
-  16 GUI verification steps pass.
+- All 134 pure tests, all 17 headless Blender integration checks, all 16
+  GUI verification steps, and all 14 GUI placement steps (two-process
+  suite including project reopen) pass.
 - Addon registers/unregisters cleanly inside Blender (panel, operators,
   scene properties, preferences).
 - UI logging is centralized in `bridge/ui_log.py`: thread-safe queue on
@@ -233,6 +266,13 @@ it. Screenshots land in a temp dir reported at the end of the run.
 - Chat rendering note: Blender 5.3 only repaints a Text Editor body when
   `SpaceTextEditor.top` is assigned; `bridge/chat.py` uses that for both
   display refresh and scrollback-aware autoscroll.
+- Chat placement is geometry-verified in a real GUI: LEFT/RIGHT chats
+  measured at exactly the requested 28% width, BOTTOM at 30% height,
+  classified from real `Area` rects (never list ordering or hardcoded
+  coordinates); repeated opens reuse the single area; an unrelated Text
+  Editor with user work is never adopted or overwritten; addon reload
+  and a fresh-process project reopen both reconnect the existing chat
+  without duplication.
 
 ### Known limitations
 

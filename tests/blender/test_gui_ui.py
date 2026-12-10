@@ -295,18 +295,11 @@ def step_shared_state():
 
 
 def step_open_chat():
-    """The open_chat operator must produce a Text Editor area showing the
-    chat log (Blender has no Python-registerable editor space type; the
-    Text Editor is the honest native vehicle)."""
+    """The open_chat operator must kick off placement; the area appears
+    asynchronously (Blender settles split geometry on later frames), so
+    the assertions live in the next stage after a delay."""
     result = bpy.ops.artisan.open_chat("EXEC_DEFAULT")
     assert result == {"FINISHED"}, result
-    window = bpy.context.window_manager.windows[0]
-    areas = [a for a in window.screen.areas if a.type == "TEXT_EDITOR"]
-    assert areas, "no TEXT_EDITOR area after open_chat"
-    log_areas = [a for a in areas
-                 if a.spaces.active.text is not None
-                 and a.spaces.active.text.name == "ArtisanChatLog"]
-    assert log_areas, "no Text Editor showing ArtisanChatLog"
     # push some timeline content so the screenshot shows real conversation
     import sys as _sys
     chat_mod = _sys.modules["blender_artisan.bridge.chat"]
@@ -331,25 +324,11 @@ def step_open_chat():
 
 def step_screenshot_chat():
     window = bpy.context.window_manager.windows[0]
-    areas = [a for a in window.screen.areas if a.type == "TEXT_EDITOR"]
+    areas = [a for a in window.screen.areas if a.type == "TEXT_EDITOR"
+             and a.spaces.active.text is not None
+             and a.spaces.active.text.name == "ArtisanChatLog"]
+    assert areas, "no chat area after the placement tick settled"
     area = areas[0]
-    # the split strip is small; enlarge by carving space from the 3D view
-    view = next((a for a in window.screen.areas if a.type == "VIEW_3D"), None)
-    if view is not None and area.height < 300:
-        with bpy.context.temp_override(window=window, screen=window.screen,
-                                       area=view, region=view.regions[0]):
-            bpy.ops.screen.area_split(direction="VERTICAL", factor=0.35,
-                                      cursor=(0, 0))
-        # the new area defaults to VIEW_3D; convert it and drop the thin strip
-        new_area = window.screen.areas[-1]
-        if new_area.type == "VIEW_3D":
-            new_area.type = "TEXT_EDITOR"
-            new_area.spaces.active.text = bpy.data.texts["ArtisanChatLog"]
-            # assigning ``top`` forces the text body to redraw (5.3 quirk)
-            new_area.spaces.active.top = 0
-            areas = [a for a in window.screen.areas
-                     if a.type == "TEXT_EDITOR"]
-            area = max(areas, key=lambda a: a.height)
     area.spaces.active.top = 0
     area.spaces.active.show_region_ui = True
     body = (area.spaces.active.text.as_string()
@@ -382,8 +361,8 @@ STAGES = [
     (1.5, [("prefs_page_open", step_prefs_page_open),
            ("screenshot_prefs", step_screenshot_prefs),
            ("shared_state", step_shared_state)]),
-    (0.3, [("open_chat", step_open_chat),
-           ("screenshot_chat", step_screenshot_chat)]),
+    (0.3, [("open_chat", step_open_chat)]),
+    (2.0, [("screenshot_chat", step_screenshot_chat)]),
 ]
 
 def main():

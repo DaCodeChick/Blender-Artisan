@@ -8,7 +8,8 @@ project files (see LLMConfig.to_public_dict).
 from __future__ import annotations
 
 import bpy
-from bpy.props import (BoolProperty, FloatProperty, IntProperty, StringProperty)
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty,
+                       StringProperty)
 
 from ..llm.config import LLMConfig
 
@@ -59,6 +60,29 @@ class ArtisanPreferences(bpy.types.AddonPreferences):
         name="Project directory", default="",
         description="Where project state/checkpoints/renders are stored. "
                     "Empty = '<blend dir>/.artisan' (or temp dir for unsaved files)")
+
+    # chat workspace placement
+    chat_placement: EnumProperty(
+        name="Chat placement", default="LEFT",
+        description="Where Open Chat puts the Artisan Chat editor when "
+                    "creating a new area",
+        items=[("LEFT", "Left of Viewport", "Vertical column left of the 3D Viewport (default)", 0),
+               ("RIGHT", "Right of Viewport", "Vertical column right of the 3D Viewport", 1),
+               ("BOTTOM", "Bottom of Viewport", "Horizontal area beneath the 3D Viewport", 2),
+               ("REUSE", "Reuse Existing",
+                "Prefer an already-open Artisan Chat editor; fall back to "
+                "Left placement when none exists", 3)])
+    chat_width_pct: IntProperty(
+        name="Chat width (%)", default=28, min=10, max=50,
+        description="Width of the chat column for left/right placement, "
+                    "as a percent of the viewport width. Blender's split "
+                    "operator cannot give a newly created area more than "
+                    "half of its source, so this is capped at 50%.")
+    chat_height_pct: IntProperty(
+        name="Chat height (%)", default=30, min=10, max=50,
+        description="Height of the chat area for bottom placement, as a "
+                    "percent of the viewport height (capped at 50% by "
+                    "Blender's split constraints)")
 
     def to_llm_config(self) -> LLMConfig:
         return LLMConfig(
@@ -122,6 +146,16 @@ def draw_config_ui(layout, prefs: "ArtisanPreferences") -> None:
     box.label(text="Harness")
     box.prop(prefs, "approve_destructive")
     box.prop(prefs, "project_dir")
+
+    box = col.box()
+    box.label(text="Chat Workspace")
+    box.prop(prefs, "chat_placement", text="Placement")
+    if prefs.chat_placement in ("LEFT", "RIGHT"):
+        box.prop(prefs, "chat_width_pct", text="Width")
+    elif prefs.chat_placement == "BOTTOM":
+        box.prop(prefs, "chat_height_pct", text="Height")
+    place_note = box.row()
+    place_note.label(text="Applies to new chats only.", icon="INFO")
 
 
 def get_prefs() -> ArtisanPreferences:
