@@ -135,7 +135,7 @@ reproducible.
 Pure-python suite (no Blender needed):
 
 ```bash
-uv run pytest          # 74 tests: validation, registry, engine math,
+uv run pytest          # 78 tests: validation, registry, engine math,
                        # LLM parsing/recovery, HTTP client, project state,
                        # agent session state machine (fakes), approvals
 ```
@@ -150,8 +150,10 @@ Covers: catalog registration, deterministic organic mesh creation,
 region-limited deformation (verified no falloff leak), local smoothing,
 measurement/inspection/symmetry, voxel blend watertightness, validation
 error envelopes, checkpoint save/restore round-trip, diagnostic rendering,
-addon register/unregister, and a scripted end-to-end agent session over the
-real tool runner.
+addon register/unregister, UI log CollectionProperty behavior (real
+`.add()`/`.remove()` semantics, worker-thread pushes, bounded 200-entry
+history, probe-result properties, probe message formatting), and a
+scripted end-to-end agent session over the real tool runner.
 
 GUI verification suite (real Blender GUI window, isolated user config):
 
@@ -165,14 +167,32 @@ addon enable via `addon_utils`, preference persistence to the user config
 (binary `userpref.blend`), the sidebar **Model Configuration** section
 (shipped collapsed default + expanded render with all fields), and that
 the **Config** button opens the Preferences editor directly on the Add-ons
-page with the Artisan addon expanded. Screenshots land in a temp dir
-reported at the end of the run.
+page with the Artisan addon expanded. It also invokes the real **Probe
+Endpoint** operator against an unreachable endpoint and asserts the clear
+failure feedback (scene probe properties + formatted log lines) reaches the
+sidebar via the shared ui_log timer — with no task running — and screenshots
+it. Screenshots land in a temp dir reported at the end of the run.
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 74 pure tests and all 11 headless Blender integration checks pass.
+- All 78 pure tests, all 12 headless Blender integration checks, and all
+  14 GUI verification steps pass.
 - Addon registers/unregisters cleanly inside Blender (panel, operators,
   scene properties, preferences).
+- UI logging is centralized in `bridge/ui_log.py`: thread-safe queue on
+  the producer side, main-thread flush timer writing real
+  CollectionProperty items (`.add()` + `.text`, bounded to 200 entries).
+  Worker threads never touch bpy directly. Flush exceptions are printed
+  and surfaced in the log — never silently swallowed.
+- **Probe Endpoint** shows clear success ("Endpoint OK — N model(s): …")
+  or failure ("Endpoint probe FAILED — HTTP 4xx/5xx …" / transport error)
+  in the sidebar without a running task; HTTP status and response detail
+  are included by `LLMClient.probe()`.
+- The sidebar shows agent state, iteration count, and elapsed time while
+  requesting (throttled redraws keep the counter ticking, so a slow
+  inference is distinguishable from a stalled request); session tick errors
+  are logged and retried with backoff instead of silently stopping the
+  session timer.
 - Checkpoints are real blend files; restore rolls the scene back exactly.
 - Diagnostic renders (front/three-quarter/etc.) render headlessly.
 

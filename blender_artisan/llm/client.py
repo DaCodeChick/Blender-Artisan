@@ -141,6 +141,14 @@ class LLMClient:
                 body = json.loads(resp.read().decode("utf-8", errors="replace"))
             models = [m.get("id") for m in body.get("data", []) if isinstance(m, dict)]
             return {"reachable": True, "models": models}
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:200]
+            except Exception:  # noqa: BLE001
+                pass
+            return {"reachable": False,
+                    "error": f"HTTP {exc.code} {exc.reason}" + (f" — {detail}" if detail else "")}
         except Exception as exc:  # noqa: BLE001
             return {"reachable": False, "error": f"{type(exc).__name__}: {exc}"}
 

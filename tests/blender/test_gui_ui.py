@@ -16,6 +16,10 @@ Verifies, with real UI rendering and screenshots:
      tab (expanded, same prefs instance).
   5. ARTISAN_OT_open_prefs actually opens the Preferences editor on the
      Add-ons page with the Artisan addon expanded.
+  6. The real Probe Endpoint operator delivers clear failure feedback
+     (endpoint at localhost:1235 is unreachable) to the sidebar without
+     any running session: worker thread → shared ui_log queue → flush
+     timer → scene properties → rendered panel.
 
 Writes a JSON report to $ARTISAN_GUI_REPORT (default /tmp) and exits
 Blender. The wrapper (tests/run_gui_tests.sh) checks the report, scans
@@ -37,6 +41,13 @@ SHOT_DIR = os.environ.get("ARTISAN_GUI_SHOTS", "/tmp/artisan_gui_shots")
 os.makedirs(SHOT_DIR, exist_ok=True)
 
 report = {"steps": [], "notes": []}
+
+import time as _time
+_T0 = _time.time()
+
+
+def _elapsed() -> str:
+    return f"t={_time.time() - _T0:.2f}s hb={bpy.app.driver_namespace.get('heartbeat', 0)}"
 
 
 def record(name, fn):
@@ -147,6 +158,51 @@ def step_open_prefs():
     assert result == {"FINISHED"}, result
 
 
+def step_trigger_probe():
+    """Invoke the REAL Probe Endpoint operator. The worker thread probes
+    http://localhost:1235/v1 (nothing listens there), so the addon's own
+    ui_log path must deliver a clear failure to the sidebar — exercising
+    operator → worker thread → ui_log → flush timer → scene props."""
+    import sys as _sys
+    mod = _sys.modules.get("blender_artisan.bridge.ui_log")
+    print(f"[gui-test] pre-trigger: {_elapsed()} "
+          f"ui_log={getattr(mod, '__file__', None)} "
+          f"registered={bpy.app.timers.is_registered(mod._flush) if mod else 'n/a'} "
+          f"running={getattr(mod, '_timer_running', 'n/a')}", flush=True)
+    result = bpy.ops.artisan.probe_endpoint("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+    # do NOT import blender_artisan here: the test process has REPO_ROOT on
+    # sys.path, and a second module instance would have its own queue
+
+
+def step_assert_probe_feedback():
+    """After the probe round-trip, the sidebar props must show a clear
+    failure and the log must contain the formatted line — no session
+    running."""
+    props = bpy.context.scene.artisan
+    texts = [item.text for item in props.logs]
+    if props.probe_state != "ERROR":  # diagnostics before failing
+        import sys as _sys
+        for name, m in list(_sys.modules.items()):
+            if name.endswith("ui_log"):
+                print(f"[gui-test] debug mod {name}: file={m.__file__} "
+                      f"id={id(m)} pending={m.pending_count()} "
+                      f"registered={bpy.app.timers.is_registered(m._flush)} "
+                      f"running={m._timer_running}", flush=True)
+        print(f"[gui-test] debug heartbeat={bpy.app.driver_namespace.get('heartbeat', 0)} "
+              f"{_elapsed()} "
+              f"beat_times={bpy.app.driver_namespace.get('beat_times', [])[:5]}... "
+              f"last={bpy.app.driver_namespace.get('beat_times', [])[-1:]} "
+              f"logs={texts} probe_state={props.probe_state!r}", flush=True)
+    assert props.probe_state == "ERROR", \
+        f"probe_state={props.probe_state!r} logs={texts}"
+    assert "Endpoint probe FAILED" in props.probe_message, props.probe_message
+    assert any("Endpoint probe FAILED" in t for t in texts), texts
+    assert any("Probing endpoint" in t for t in texts), texts
+    report["notes"].append(
+        f"probe failure feedback rendered: {props.probe_message[:80]}")
+
+
 # ---------------------------------------------------------------------------
 # asynchronous follow-ups (let the UI actually render first)
 # ---------------------------------------------------------------------------
@@ -199,6 +255,14 @@ def step_screenshot_sidebar_expanded():
     assert "DEFAULT_CLOSED" in bpy.types.VIEW3D_PT_artisan_model_config.bl_options
 
 
+def step_screenshot_ui_log():
+    _force_ui_redraw()
+    path = os.path.join(SHOT_DIR, "sidebar_ui_log_feedback.png")
+    bpy.ops.screen.screenshot(filepath=path)
+    assert os.path.exists(path) and os.path.getsize(path) > 10000, path
+    report["notes"].append(f"sidebar screenshot (log+probe): {path}")
+
+
 def step_prefs_page_open():
     wm = bpy.context.window_manager
     pref_areas = [a for w in wm.windows for a in w.screen.areas
@@ -224,43 +288,58 @@ def step_shared_state():
     assert b"shared-state-check" in _userpref_bytes()
 
 
+# Stages run strictly sequentially: each stage's steps execute only after
+# the previous stage's delay has elapsed. (Registering all stages up front
+# with small first_intervals makes them fire back-to-back — the delays are
+# ignored as ordering, not as dependencies.)
+STAGES = [
+    # (delay before stage runs, [(step name, fn), ...])
+    (1.5, [("activate_artisan_tab", step_activate_artisan_tab)]),
+    (0.05, [("trigger_probe", step_trigger_probe)]),
+    (2.5, [("assert_probe_feedback", step_assert_probe_feedback),
+           ("screenshot_ui_log", step_screenshot_ui_log)]),
+    (0.3, [("screenshot_sidebar", step_screenshot_sidebar),
+           ("expand_for_screenshot", step_expand_for_screenshot)]),
+    (1.0, [("screenshot_sidebar_expanded", step_screenshot_sidebar_expanded),
+           ("open_prefs", step_open_prefs)]),
+    (1.5, [("prefs_page_open", step_prefs_page_open),
+           ("screenshot_prefs", step_screenshot_prefs),
+           ("shared_state", step_shared_state)]),
+]
+
+
 def main():
+    # heartbeat: proves app timers fire in this process
+    import time as _time
+
+    def _beat():
+        ns = bpy.app.driver_namespace
+        ns["heartbeat"] = ns.get("heartbeat", 0) + 1
+        return 0.1
+    bpy.app.timers.register(_beat, first_interval=0.1)
+
     record("enable_addon", step_enable_addon)
     record("configure_and_persist", step_configure_and_persist)
     record("sidebar_open", step_sidebar_open)
     flush()
 
-    def stage2():
-        record("activate_artisan_tab", step_activate_artisan_tab)
-        flush()
-        return 1.2  # let the sidebar redraw with the Artisan tab
+    def _make_stage(idx):
+        _delay, steps = STAGES[idx]
 
-    bpy.app.timers.register(stage2, first_interval=1.5)
+        def _run():
+            for name, fn in steps:
+                record(name, fn)
+            flush()
+            if idx + 1 < len(STAGES):
+                nxt = _make_stage(idx + 1)
+                bpy.app.timers.register(nxt,
+                                        first_interval=STAGES[idx + 1][0])
+            else:
+                finish()
+            return None
+        return _run
 
-    def stage3():
-        record("screenshot_sidebar", step_screenshot_sidebar)
-        record("expand_for_screenshot", step_expand_for_screenshot)
-        flush()
-        return 1.0  # let the expanded sidebar redraw
-
-    bpy.app.timers.register(stage3, first_interval=0.05)
-
-    def stage4():
-        record("screenshot_sidebar_expanded", step_screenshot_sidebar_expanded)
-        record("open_prefs", step_open_prefs)
-        flush()
-        return 1.5  # let the Preferences editor render
-
-    bpy.app.timers.register(stage4, first_interval=0.05)
-
-    def stage5():
-        record("prefs_page_open", step_prefs_page_open)
-        record("screenshot_prefs", step_screenshot_prefs)
-        record("shared_state", step_shared_state)
-        finish()
-        return None
-
-    bpy.app.timers.register(stage5, first_interval=0.05)
+    bpy.app.timers.register(_make_stage(0), first_interval=STAGES[0][0])
 
 
 main()

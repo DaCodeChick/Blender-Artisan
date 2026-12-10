@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import bpy
 from bpy.props import (BoolProperty, CollectionProperty, IntProperty, StringProperty)
 
 from ..agent.session import SessionState
-from . import addon_prefs, session_bridge
+from . import addon_prefs, session_bridge, ui_log
 
 
 # ---------------------------------------------------------------------------
@@ -28,6 +31,11 @@ class ArtisanSceneProps(bpy.types.PropertyGroup):
     pending_description: StringProperty(default="")
     logs: CollectionProperty(type=ArtisanLogItem)
     log_index: IntProperty(default=0)
+    # endpoint probe feedback (independent of any running session)
+    probe_state: StringProperty(
+        name="Probe state", default="NONE",
+        description="NONE | PENDING | OK | ERROR")
+    probe_message: StringProperty(default="")
 
 
 # ---------------------------------------------------------------------------
@@ -74,13 +82,27 @@ class VIEW3D_PT_artisan(bpy.types.Panel):
         row.operator("artisan.probe_endpoint", icon="URL", text="Probe Endpoint")
         row.operator("artisan.open_prefs", icon="URL", text="Config")
 
+        # endpoint probe feedback — shown whenever present, session or not
+        if props.probe_state != "NONE" and props.probe_message:
+            probe_row = layout.row()
+            icon = {"OK": "CHECKMARK", "ERROR": "ERROR"}.get(
+                props.probe_state, "INFO")
+            probe_row.label(text=_wrap(props.probe_message), icon=icon)
+
         # checkpoint quick actions
         row = layout.row(align=True)
         row.operator("artisan.save_checkpoint", icon="FAKE_USER_ON", text="Checkpoint")
 
         # status + log
         layout.separator()
-        layout.label(text=f"State: {state}   Iterations: {props.iteration}")
+        state_text = f"State: {state}   Iterations: {props.iteration}"
+        if state == "requesting" and session is not None:
+            started = session_bridge.request_started_at()
+            if started:
+                # elapsed time distinguishes slow inference from a stall
+                state_text = (f"State: requesting ({time.time() - started:.0f}s)"
+                              f"   Iterations: {props.iteration}")
+        layout.label(text=state_text)
         box = layout.box()
         shown = props.logs[max(0, len(props.logs) - 12):]
         for item in shown:
@@ -199,17 +221,29 @@ class ARTISAN_OT_probe_endpoint(bpy.types.Operator):
 
     def execute(self, context):
         from ..llm.client import LLMClient
-        prefs = addon_prefs.get_prefs()
+        props = context.scene.artisan
+        try:
+            config = addon_prefs.get_prefs().to_llm_config()
+        except Exception as exc:  # noqa: BLE001
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        # main-thread state update before the worker starts; the worker
+        # only enqueues results via ui_log (never touches bpy directly)
+        props.probe_state = "PENDING"
+        props.probe_message = f"Probing {config.base_url} …"
+        ui_log.push("Probing endpoint …", "state")
 
         def work():
             try:
-                info = LLMClient(prefs.to_llm_config()).probe()
+                info = LLMClient(config).probe()
             except Exception as exc:  # noqa: BLE001
-                info = {"reachable": False, "error": str(exc)}
-            _log_to_main_thread(f"Endpoint probe: {info}")
+                info = {"reachable": False, "error": f"{type(exc).__name__}: {exc}"}
+            message = ui_log.format_probe_message(info, config.base_url)
+            ui_log.push_probe("OK" if info.get("reachable") else "ERROR", message)
 
-        import threading
-        threading.Thread(target=work, daemon=True, name="artisan-probe").start()
+        threading.Thread(target=work, daemon=True,
+                         name="artisan-probe").start()
         return {"FINISHED"}
 
 
@@ -257,21 +291,6 @@ class ARTISAN_OT_save_checkpoint(bpy.types.Operator):
         return {"FINISHED"}
 
 
-_PROBE_LOCK = __import__("threading").Lock()
-
-
-def _log_to_main_thread(message: str) -> None:
-    def apply():
-        props = getattr(bpy.context.scene, "artisan", None)
-        if props is not None:
-            props.logs[-200:].append(message)
-        return None
-    try:
-        bpy.app.timers.register(apply, first_interval=0.1)
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def _sync_ui() -> None:
     """Refresh scene props from the live session (called on state events)."""
     props = getattr(bpy.context.scene, "artisan", None)
@@ -312,9 +331,11 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.artisan = bpy.props.PointerProperty(type=ArtisanSceneProps)
     session_bridge.set_state_listener(_sync_ui)
+    ui_log.start()
 
 
 def unregister():
+    ui_log.stop()
     session_bridge.set_state_listener(None)
     if hasattr(bpy.types.Scene, "artisan"):
         del bpy.types.Scene.artisan

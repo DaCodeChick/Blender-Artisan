@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import time
+import traceback
 from typing import Callable, Optional
 
 import bpy
@@ -15,7 +17,7 @@ import bpy
 from ..agent.session import AgentSession, SessionConfig, SessionState
 from ..core.project import ProjectState
 from ..llm.client import BackgroundLLM, LLMClient
-from . import addon_prefs, register_ops
+from . import addon_prefs, register_ops, ui_log
 from .services import (BlenderContext, CheckpointService, RenderService,
                        SceneService, default_project_dir)
 
@@ -23,6 +25,10 @@ _session: Optional[AgentSession] = None
 _background: Optional[BackgroundLLM] = None
 _timer_registered = False
 _on_state_change: Optional[Callable[[], None]] = None
+_request_started_at: float = 0.0
+_tick_errors = 0
+_last_redraw = 0.0
+_MAX_TICK_ERRORS = 5
 
 
 # ---------------------------------------------------------------------------
@@ -149,8 +155,15 @@ def get_session() -> Optional[AgentSession]:
     return _session
 
 
+def request_started_at() -> float:
+    """Monotonic-free wall-clock time of the last state transition, used by
+    the sidebar to show elapsed time while the session is requesting."""
+    return _request_started_at
+
+
 def start_session(task: str, objective: Optional[str] = None) -> AgentSession:
-    global _session, _background
+    global _session, _background, _tick_errors
+    _tick_errors = 0
     if _session is not None and _session.state not in (
             SessionState.DONE, SessionState.FAILED, SessionState.CANCELLED):
         raise RuntimeError("A session is already running; cancel or finish it first")
@@ -204,9 +217,17 @@ def start_session(task: str, objective: Optional[str] = None) -> AgentSession:
     session.project.save()
 
     def on_event(event) -> None:
+        global _request_started_at
+        if event.kind == "state":
+            _request_started_at = time.time()
         _log_to_ui(event.message, event.kind)
         if _on_state_change:
-            _on_state_change()
+            try:
+                _on_state_change()
+            except Exception:  # noqa: BLE001 — surfaced, never swallowed
+                tb = traceback.format_exc(limit=3)
+                print(f"[Blender Artisan] UI state sync failed:\n{tb}", flush=True)
+                ui_log.push(f"UI state sync failed: {tb}", "error")
 
     session.on_event = on_event
     _session = session
@@ -216,41 +237,81 @@ def start_session(task: str, objective: Optional[str] = None) -> AgentSession:
 
 
 def _log_to_ui(message: str, kind: str = "log") -> None:
-    prop_group = getattr(bpy.context.scene, "artisan", None)
-    if prop_group is None:
-        return
-    try:
-        prop_group.logs[-200:].append(f"[{kind}] {message}")
-    except Exception:  # noqa: BLE001
-        pass
+    """All UI log writes funnel through ui_log (thread-safe, bounded,
+    CollectionProperty-correct). No silent exception swallowing here."""
+    ui_log.push(message, kind)
 
 
 def _tick() -> float | None:
     """Timer callback: advance session one step on the main thread."""
-    global _timer_registered
+    global _timer_registered, _tick_errors
     session = _session
     if session is None:
         _timer_registered = False
         return None
     try:
         more = session.step()
+        _tick_errors = 0
     except Exception as exc:  # noqa: BLE001
-        _log_to_ui(f"session tick error: {exc}", "error")
-        more = False
+        # A single bad tick must not silently kill the session loop; log
+        # it, back off, and only give up after repeated failures.
+        _tick_errors += 1
+        traceback.print_exc()
+        ui_log.push(f"session tick error: {exc}", "error")
+        if _tick_errors >= _MAX_TICK_ERRORS:
+            ui_log.push(
+                "Too many consecutive session tick errors — stopping the "
+                "session timer to avoid an error loop", "error")
+            _finish_session(session)
+            _timer_registered = False
+            return None
+        return 0.5
     if session.state in (SessionState.DONE, SessionState.FAILED, SessionState.CANCELLED):
-        _log_to_ui(f"Session {session.state.value}: {session.result_summary or ''}", "state")
-        try:
-            session.project.save()
-        except Exception:  # noqa: BLE001
-            pass
-        if _background is not None:
-            _background.shutdown()
-        if _on_state_change:
-            _on_state_change()
+        _finish_session(session)
+        _timer_registered = False
         return None  # stop timer; session object stays for inspection
     if not more:
+        # the timer is removed by Blender; clear the flag so a future
+        # resume/reject can re-register it (stale flag = stalled agent)
+        _timer_registered = False
         return None
+    _maybe_redraw_while_requesting(session)
     return 0.05
+
+
+def _finish_session(session: AgentSession) -> None:
+    _log_to_ui(f"Session {session.state.value}: {session.result_summary or ''}", "state")
+    try:
+        session.project.save()
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+    if _background is not None:
+        _background.shutdown()
+    if _on_state_change:
+        try:
+            _on_state_change()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            ui_log.push(f"UI state sync failed: {traceback.format_exc(limit=3)}", "error")
+
+
+def _maybe_redraw_while_requesting(session: AgentSession) -> None:
+    """Throttled redraw so the elapsed-time label keeps ticking while the
+    session waits on inference (a stalled request must be visible)."""
+    global _last_redraw
+    if session.state != SessionState.REQUESTING:
+        return
+    now = time.monotonic()
+    if now - _last_redraw < 0.5:
+        return
+    _last_redraw = now
+    try:
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
 
 
 def _ensure_timer() -> None:

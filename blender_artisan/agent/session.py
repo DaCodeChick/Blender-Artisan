@@ -296,6 +296,14 @@ class AgentSession:
                 summary=result.get("data", {}),
             )
         self.project.save()
+        # surface every tool call and failure in the UI log
+        if result.get("ok"):
+            self._emit("log", f"Tool {op_name}: ok")
+        else:
+            err = result.get("error") or {}
+            self._emit("error",
+                       f"Tool {op_name} failed: {err.get('code', '?')} "
+                       f"{err.get('message', '')}".rstrip())
         self._append_tool_result(call.tool_call_id, result, images)
         self._state(SessionState.EXECUTING)
         self._run_next_call()

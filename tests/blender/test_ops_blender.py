@@ -235,6 +235,102 @@ def test_addon_register_unregister():
 
 
 # ---------------------------------------------------------------------------
+# UI logging: real CollectionProperty behavior + bounded history + threading
+# ---------------------------------------------------------------------------
+
+def test_ui_log_collection_property():
+    import threading
+
+    from blender_artisan.bridge import ui_log
+
+    # the addon is already registered by the previous check; ensure live
+    if not hasattr(bpy.types.Scene, "artisan"):
+        blender_artisan.register()
+    props = bpy.context.scene.artisan
+    logs = props.logs
+
+    # drain anything the flush timer may have queued
+    ui_log.stop()
+    ui_log.flush_once()
+    while len(logs):
+        logs.remove(0)
+    # 1. a real CollectionProperty has no append() at all (AttributeError);
+    #    items must be created with .add() and filled property-by-property
+    try:
+        logs.append("naive")  # type: ignore[attr-defined]
+        raise AssertionError("CollectionProperty.append() should not exist")
+    except AttributeError:
+        pass
+
+    # 2. the legacy slice-append pattern silently no-ops (the original bug)
+    before = len(logs)
+    logs[-200:].append("legacy bug")
+    assert len(logs) == before, "slice append must not modify the collection"
+
+    # 3. ui_log.push + flush_once writes real items with correct text
+    assert ui_log.push("alpha", "state") is None
+    ui_log.push("beta", "error")
+    assert ui_log.pending_count() == 2
+    written = ui_log.flush_once()
+    assert written == 2
+    assert len(logs) == 2
+    assert logs[0].text == "[state] alpha"
+    assert logs[1].text == "[error] beta"
+
+    # 4. pushes from a worker thread are delivered (thread-safe queue)
+    done = threading.Event()
+
+    def worker():
+        for i in range(5):
+            ui_log.push(f"thread-{i}")
+        done.set()
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join(timeout=5)
+    assert done.is_set()
+    assert ui_log.pending_count() == 5
+    ui_log.flush_once()
+    assert len(logs) == 7
+    assert logs[-1].text == "[log] thread-4"
+
+    # 5. bounded history: oldest entries are dropped past MAX_ENTRIES
+    for i in range(ui_log.MAX_ENTRIES + 50):
+        ui_log.push(f"filler-{i}")
+    ui_log.flush_once()
+    assert len(logs) == ui_log.MAX_ENTRIES
+    # the 50 oldest lines (incl. earlier markers) must have been evicted
+    assert "alpha" not in [item.text for item in logs]
+    assert logs[-1].text == f"[log] filler-{ui_log.MAX_ENTRIES + 49}"
+    assert logs[0].text == "[log] filler-50"
+
+    # 6. probe results update dedicated scene props AND the log
+    while len(logs):
+        logs.remove(0)
+    ui_log.push_probe("ERROR", "Endpoint probe FAILED — HTTP 500 boom")
+    ui_log.flush_once()
+    assert props.probe_state == "ERROR"
+    assert props.probe_message == "Endpoint probe FAILED — HTTP 500 boom"
+    assert len(logs) == 1 and logs[0].text.startswith("[error] Endpoint probe FAILED")
+
+    # 7. stop() drops the queue; formatting is clear in both outcomes
+    ui_log.push("dropped")
+    ui_log.stop()
+    assert ui_log.pending_count() == 0
+
+    fmt = ui_log.format_probe_message
+    ok_msg = fmt({"reachable": True, "models": ["llama-3", "mistral", "qwen"]},
+                 "http://localhost:1234/v1")
+    assert "Endpoint OK" in ok_msg and "3 model(s)" in ok_msg and "llama-3" in ok_msg
+    ok_many = fmt({"reachable": True, "models": [f"m{i}" for i in range(9)]})
+    assert "+3 more" in ok_many
+    empty_msg = fmt({"reachable": True, "models": []}, "http://x/v1")
+    assert "no models listed" in empty_msg
+    fail_msg = fmt({"reachable": False, "error": "HTTP 401 Unauthorized"})
+    assert fail_msg.startswith("Endpoint probe FAILED") and "HTTP 401" in fail_msg
+
+
+# ---------------------------------------------------------------------------
 # end-to-end scripted agent session over the real tool runner
 # ---------------------------------------------------------------------------
 
@@ -336,6 +432,7 @@ def main():
     check("checkpoint_save_restore", test_checkpoint_save_restore)
     check("render_views", test_render_views)
     check("addon_register_unregister", test_addon_register_unregister)
+    check("ui_log_collection_property", test_ui_log_collection_property)
     check("scripted_agent_session", test_scripted_agent_session_end_to_end)
 
     failed = [name for name, ok, _ in RESULTS if not ok]
