@@ -88,9 +88,16 @@ of truth.
 2. Blender → Preferences → Add-ons → Install… → select the zip → enable
    **Blender Artisan**.
 3. Open the 3D Viewport sidebar (N) → **Artisan** tab.
-4. In Add-on Preferences, set your endpoint **Base URL** (e.g.
-   `http://localhost:1234/v1`), **Model**, and declare its capabilities
-   (tools / vision / JSON mode) explicitly — the harness never guesses.
+4. Configure the model in either of two places — both draw the *same*
+   preference properties, so they never diverge:
+   - the **Artisan sidebar → Model Configuration** collapsible section
+     (Inference Endpoint, Model Capabilities, Generation, Harness), or
+   - **Add-on Preferences**, opened via the **Config** button in the
+     Artisan panel (navigates Blender straight to the addon's page), or
+     via Preferences → Add-ons → Blender Artisan.
+5. Set your endpoint **Base URL** (e.g. `http://localhost:1234/v1`),
+   **Model**, and declare its capabilities explicitly (tool calling,
+   vision, JSON mode, reasoning effort) — the harness never guesses.
    Use **Probe Endpoint** in the panel to verify reachability and list
    served model ids.
 
@@ -146,6 +153,21 @@ error envelopes, checkpoint save/restore round-trip, diagnostic rendering,
 addon register/unregister, and a scripted end-to-end agent session over the
 real tool runner.
 
+GUI verification suite (real Blender GUI window, isolated user config):
+
+```bash
+./tests/run_gui_tests.sh   # or: BLENDER_USER_CONFIG=$(mktemp -d) blender --factory-startup --python tests/blender/test_gui_ui.py
+```
+
+Installs the addon into the isolated profile's addons directory exactly
+like a user install, then verifies with real UI rendering and screenshots:
+addon enable via `addon_utils`, preference persistence to the user config
+(binary `userpref.blend`), the sidebar **Model Configuration** section
+(shipped collapsed default + expanded render with all fields), and that
+the **Config** button opens the Preferences editor directly on the Add-ons
+page with the Artisan addon expanded. Screenshots land in a temp dir
+reported at the end of the run.
+
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
 - All 74 pure tests and all 11 headless Blender integration checks pass.
@@ -158,7 +180,8 @@ real tool runner.
 
 - Live GUI session against a real inference server has not been exercised
   in CI here (needs a running endpoint); the client is covered against a
-  local fake OpenAI-compatible server.
+  local fake OpenAI-compatible server. The configuration UI is verified in
+  a real Blender GUI window with an isolated profile (run_gui_tests.sh).
 - No reference-image system yet (Milestone 2): entity/reference tracking
   fields exist in project state, but image ingestion is not implemented.
 - Wireframe/clay render modes, silhouette comparison, and landmark metrics

@@ -72,7 +72,7 @@ class VIEW3D_PT_artisan(bpy.types.Panel):
         layout.separator()
         row = layout.row(align=True)
         row.operator("artisan.probe_endpoint", icon="URL", text="Probe Endpoint")
-        row.operator("artisan.open_prefs", icon="PREFERENCES", text="")
+        row.operator("artisan.open_prefs", icon="URL", text="Config")
 
         # checkpoint quick actions
         row = layout.row(align=True)
@@ -92,6 +92,32 @@ class VIEW3D_PT_artisan(bpy.types.Panel):
 
 def _wrap(text: str, width: int = 44) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
+
+
+class VIEW3D_PT_artisan_model_config(bpy.types.Panel):
+    """Collapsible Model Configuration section inside the Artisan tab.
+
+    Draws the *same* AddonPreferences properties as the addon preferences
+    page (shared via addon_prefs.draw_config_ui) — no duplicated state.
+    """
+
+    bl_label = "Model Configuration"
+    bl_idname = "VIEW3D_PT_artisan_model_config"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Artisan"
+    bl_parent_id = "VIEW3D_PT_artisan"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        addon = context.preferences.addons.get("blender_artisan")
+        if addon is None:
+            box = self.layout.box()
+            box.label(text="Preferences unavailable — the addon was not",
+                      icon="ERROR")
+            box.label(text="enabled through Add-ons preferences.")
+            return
+        addon_prefs.draw_config_ui(self.layout, addon.preferences)
 
 
 # ---------------------------------------------------------------------------
@@ -192,11 +218,22 @@ class ARTISAN_OT_open_prefs(bpy.types.Operator):
     bl_label = "Open Addon Preferences"
 
     def execute(self, context):
-        try:
-            bpy.context.window_manager.prefcategories.active_collection_index = -1
-        except Exception:  # noqa: BLE001
-            pass
-        self.report({"INFO"}, "Open Preferences > Add-ons > Blender Artisan")
+        import addon_utils
+
+        # Ensure the addon is discoverable as an installed module so the
+        # native preferences operator can navigate to its page.
+        addon_utils.modules(refresh=False)
+        if "blender_artisan" in addon_utils.addons_fake_modules:
+            # Sets active_section='ADDONS', expands this addon's page,
+            # filters the list, and opens the Preferences editor.
+            bpy.ops.preferences.addon_show(module="blender_artisan")
+        else:
+            # Manual/script registration fallback: open the Add-ons page.
+            context.preferences.active_section = "ADDONS"
+            bpy.ops.screen.userpref_show("INVOKE_DEFAULT", section="ADDONS")
+            self.report({"INFO"},
+                        "Addon is registered but not installed as a module; "
+                        "opened the Add-ons page")
         return {"FINISHED"}
 
 
@@ -257,6 +294,7 @@ _CLASSES = (
     ArtisanLogItem,
     ArtisanSceneProps,
     VIEW3D_PT_artisan,
+    VIEW3D_PT_artisan_model_config,
     ARTISAN_OT_start_task,
     ARTISAN_OT_pause_task,
     ARTISAN_OT_resume_task,

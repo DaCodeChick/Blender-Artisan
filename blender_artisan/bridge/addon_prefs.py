@@ -68,6 +68,48 @@ class ArtisanPreferences(bpy.types.AddonPreferences):
             request_timeout_s=self.request_timeout,
         )
 
+    def draw(self, context):
+        draw_config_ui(self.layout, self)
+
+
+def draw_config_ui(layout, prefs: "ArtisanPreferences") -> None:
+    """Shared config UI — used by both the addon preferences page and the
+    sidebar Model Configuration section, so there is exactly one copy of
+    the configuration state (the AddonPreferences properties)."""
+    col = layout.column(align=True)
+
+    box = col.box()
+    box.label(text="Inference Endpoint")
+    box.prop(prefs, "base_url")
+    box.prop(prefs, "model")
+    box.prop(prefs, "api_key")
+    note = box.row()
+    note.label(text="API key is never logged or saved.",
+               icon="INFO")
+
+    box = col.box()
+    box.label(text="Model Capabilities")
+    box.prop(prefs, "supports_tools")
+    box.prop(prefs, "supports_json_mode")
+    box.prop(prefs, "supports_vision")
+    box.prop(prefs, "supports_reasoning_effort")
+    if prefs.supports_reasoning_effort:
+        box.prop(prefs, "reasoning_effort")
+    cap_note = box.row()
+    cap_note.label(text="Declare only supported capabilities.", icon="INFO")
+
+    box = col.box()
+    box.label(text="Generation")
+    box.prop(prefs, "context_window")
+    box.prop(prefs, "max_output_tokens")
+    box.prop(prefs, "temperature")
+    box.prop(prefs, "request_timeout")
+
+    box = col.box()
+    box.label(text="Harness")
+    box.prop(prefs, "approve_destructive")
+    box.prop(prefs, "project_dir")
+
 
 def get_prefs() -> ArtisanPreferences:
     addon = bpy.context.preferences.addons.get("blender_artisan")
