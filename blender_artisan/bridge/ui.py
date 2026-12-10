@@ -49,9 +49,10 @@ class ArtisanSceneProps(bpy.types.PropertyGroup):
         items=[("DEFAULT", "Use Preference", "", 0),
                ("LEFT", "Left", "Left of the 3D Viewport", 1),
                ("RIGHT", "Right", "Right of the 3D Viewport", 2),
-               ("BOTTOM", "Bottom", "Beneath the 3D Viewport", 3),
+               ("TOP", "Top", "Above the 3D Viewport", 3),
+               ("BOTTOM", "Bottom", "Beneath the 3D Viewport", 4),
                ("REUSE", "Reuse", "Reuse an existing chat, create none",
-                4)])
+                5)])
 
 
 # ---------------------------------------------------------------------------

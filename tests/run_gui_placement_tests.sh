@@ -20,7 +20,7 @@ echo "report      : $REPORT"
 BLENDER_USER_CONFIG="$USERCFG" \
 ARTISAN_GUI_REPORT="$REPORT" \
 ARTISAN_GUI_SHOTS="$SHOTS" \
-timeout 180 "$BLENDER" --factory-startup \
+timeout -k 5 180 "$BLENDER" --factory-startup \
     --python "$REPO_ROOT/tests/blender/test_gui_placement.py" \
     > "$LOG" 2>&1
 RUN_EXIT=$?
@@ -67,7 +67,7 @@ BLENDER_USER_CONFIG="$USERCFG" \
 ARTISAN_GUI_REPORT="$REPORT2" \
 ARTISAN_GUI_SHOTS="$SHOTS" \
 ARTISAN_REOPEN_BLEND=1 \
-timeout 90 "$BLENDER" "$REOPEN_BLEND" \
+timeout -k 5 90 "$BLENDER" "$REOPEN_BLEND" \
     --python "$REPO_ROOT/tests/blender/test_gui_placement.py" \
     >> "$LOG2" 2>&1
 RUN_EXIT2=$?

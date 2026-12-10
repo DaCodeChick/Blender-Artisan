@@ -168,25 +168,36 @@ puts a *new* chat area:
 |---|---|
 | **Left of Viewport** (default) | vertical column left of the 3D viewport, ~28% of its width |
 | **Right of Viewport** | vertical column right of the viewport |
+| **Top of Viewport** | horizontal area above the viewport, ~30% of its height |
 | **Bottom of Viewport** | horizontal area beneath the viewport, ~30% of its height |
 | **Reuse Existing** | reuse an open chat; fall back to Left when none exists |
 
 Chat Width (%)/Chat Height (%) are configurable (10–50%; Blender's split
-operator cannot give a newly created area more than half of its source).
-A small **Place** dropdown in the sidebar overrides the preference for a
-single open. Placement applies only when creating a new area — an already
-open chat is always reused (never duplicated, never moved), and manual
-resizes are respected. The chat area and its log are ordinary Blender
-data, so `.blend`/workspace persistence carries them across project
-reopens and addon reloads; reopening reconnects instead of duplicating.
+operator cannot give a newly created area more than half of its source);
+Height applies to both Top and Bottom. A small **Place** dropdown in the
+sidebar overrides the preference for a single open. Placement applies only
+when creating a new area — an already-open chat is always reused (never
+duplicated, never moved), and manual resizes are respected. The chat area
+and its log are ordinary Blender data, so `.blend`/workspace persistence
+carries them across project reopens and addon reloads; reopening
+reconnects instead of duplicating.
 
 Implementation note: Blender 5.3's `area_split` ignores its `cursor`
-argument and always gives the new area the minority side (`factor` picks
-the split point; >0.5 places it right/below). `core/placement.py`
-encodes the verified mapping, and `bridge/chat.py` verifies the *actual*
+argument and gives the new area the **minority side**: `factor ≤ 0.5`
+places it left (vertical) / bottom (horizontal), `factor > 0.5` right /
+top — a mapping verified in the 5.3 source *and* empirically across the
+default, Animation, and pre-split nonstandard layouts. Area rects use a
+**bottom-left origin** (`Area.y` grows upward — a common trap that
+inverts top/bottom reasoning). `core/placement.py` encodes the verified
+mapping for all four sides, and `bridge/chat.py` classifies the *actual*
 area rectangles from a main-thread tick (split geometry settles
-asynchronously) instead of assuming a side — with an `area_swap`
-repair path and an honest log message if the layout misbehaves.
+asynchronously) instead of trusting the factor. A wrong side is repaired
+with supported operations only: the misplaced area is removed with
+`area_join` (restoring the original layout) and the split is retried once
+with the reciprocal factor; a second failure leaves the layout untouched
+and reports an explicit error — placement is never silently wrong.
+(`area_swap` cannot repair sides: it exchanges space *data* between
+adjacent areas, not geometry — verified as a no-op for same-type areas.)
 
 ### Sidebar (status surface)
 
@@ -266,8 +277,8 @@ it. Screenshots land in a temp dir reported at the end of the run.
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 144 pure tests, all 18 headless Blender integration checks, all 16
-  GUI verification steps, and all 20 GUI chat-workspace steps (two
+- All 148 pure tests, all 18 headless Blender integration checks, all 16
+  GUI verification steps, and all 33 GUI chat-workspace steps (two
   processes, including project reopen) pass.
 - Addon registers/unregisters cleanly inside Blender (panel, operators,
   scene properties, preferences).
@@ -294,13 +305,15 @@ it. Screenshots land in a temp dir reported at the end of the run.
 - Chat rendering note: Blender 5.3 only repaints a Text Editor body when
   `SpaceTextEditor.top` is assigned; `bridge/chat.py` uses that for both
   display refresh and scrollback-aware autoscroll.
-- Chat placement is geometry-verified in a real GUI: LEFT/RIGHT chats
-  measured at exactly the requested 28% width, BOTTOM at 30% height,
-  classified from real `Area` rects (never list ordering or hardcoded
-  coordinates); repeated opens reuse the single area; an unrelated Text
-  Editor with user work is never adopted or overwritten; addon reload
-  and a fresh-process project reopen both reconnect the existing chat
-  without duplication.
+- Chat placement is geometry-verified in a real GUI for all four
+directions: LEFT/RIGHT at the requested 28% width, TOP/BOTTOM at 30%
+height (including in a nonstandard pre-split layout where the placement
+target touches no window edge), classified from real `Area` rects with
+the bottom-left-origin convention (never list ordering, factor
+assumptions, or hardcoded coordinates); repeated opens reuse the single
+area; an unrelated Text Editor with user work is never adopted or
+overwritten; addon reload and a fresh-process project reopen both
+reconnect the existing chat without duplication.
 - Display modes are verified end-to-end in the GUI with marker events:
   Clean/Balanced never render raw tool JSON; Debug restores everything
   after Clean; errors and approvals are visible in every mode; toggle

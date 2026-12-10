@@ -8,17 +8,23 @@ tests/blender/test_gui_ui.py, but focused on where the chat area lands:
      the requested ~28% width) — not beneath it.
   2. RIGHT placement: chat column on the right of the viewport.
   3. BOTTOM placement: chat area beneath the viewport.
-  4. Reuse: repeated Open Chat calls never create duplicate editors.
-  5. Unrelated Text Editors showing user work are never adopted or
+  4. TOP placement: chat area above the viewport.
+  5. BOTTOM placement in a nonstandard layout (viewport pre-split, so
+     the placement target touches neither window edge).
+  6. Reuse: repeated Open Chat calls never create duplicate editors.
+  7. Unrelated Text Editors showing user work are never adopted or
      overwritten; no duplicate chat appears next to one.
-  6. Addon reload: after disable+enable, the existing chat area is
+  8. Addon reload: after disable+enable, the existing chat area is
      detected and reused, not duplicated.
-  7. Project reopen: the chat area and its log survive saving/reopening
+  9. Project reopen: the chat area and its log survive saving/reopening
      the .blend; Open Chat reconnects instead of duplicating.
 
 Geometry is asserted with blender_artisan.core.placement.classify_side
 against the actual Area rects — never area-list ordering or hardcoded
-window coordinates. Screenshots are captured for each placement.
+window coordinates. Area rects use a bottom-left origin (y grows
+upward); the earlier y-down assumption inverted TOP/BOTTOM, which the
+Top/Bottom geometry steps here now catch. Screenshots are captured for
+each placement.
 
 Headless tests cannot verify positioning; the failure/fallback path
 (no window / refused split) is covered in tests/blender/test_ops_blender.py.
@@ -215,6 +221,141 @@ def step_open_bottom():
 
 def step_assert_bottom():
     _assert_placed("BOTTOM", 0.30, "height", "placement_bottom.png")
+
+
+def step_close_for_top():
+    _close_chat()
+
+
+def step_open_top():
+    _prefs().chat_placement = "TOP"
+    _prefs().chat_height_pct = 30
+    result = bpy.ops.artisan.open_chat("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+
+
+def step_assert_top():
+    # chat must sit ABOVE the viewport: with the bottom-left-origin Area
+    # rects (y grows upward) that means the chat's y is higher than the
+    # viewport's — the old y-down assumption inverted exactly this case
+    _assert_placed("TOP", 0.30, "height", "placement_top.png")
+
+
+def step_close_for_nonstandard():
+    """The nonstandard phase must test *creation*, so close the chat
+    first — an open chat would (correctly) be reused instead."""
+    _close_chat()
+
+
+def step_make_nonstandard_layout():
+    """Split the viewport into two side-by-side viewports so placement
+    happens against a rect that touches neither the window's left nor
+    right edge."""
+    vp = _viewport()
+    assert vp is not None
+    with bpy.context.temp_override(window=_window(),
+                                   screen=_window().screen, area=vp,
+                                   region=vp.regions[0]):
+        r = bpy.ops.screen.area_split(direction="VERTICAL", factor=0.3,
+                                      cursor=(0, 0))
+    assert r == {"FINISHED"}, r
+
+
+def step_assert_nonstandard_split():
+    """The split from the previous stage must have settled into two real
+    viewports (rects are asynchronous)."""
+    viewports = [a for a in _areas()
+                 if a.type == "VIEW_3D" and a.width > 10]
+    assert len(viewports) >= 2, (
+        f"pre-split did not produce two viewports: "
+        f"{[(_rect(a), a.type) for a in _areas()]}")
+    report["notes"].append(
+        "nonstandard layout: " + str([_rect(v) for v in viewports]))
+
+
+def step_open_bottom_nonstandard():
+    _prefs().chat_placement = "BOTTOM"
+    _prefs().chat_height_pct = 30
+    result = bpy.ops.artisan.open_chat("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+
+
+def step_assert_bottom_nonstandard():
+    chat_mod = _chat_mod()
+    chats = _chat_areas()
+    assert len(chats) == 1, f"expected one chat, got {len(chats)}"
+    chat = chats[0]
+    vp = _viewport()
+    assert vp is not None
+    got = pl.classify_side(_rect(chat), _rect(vp))
+    assert got == "BOTTOM", (
+        f"chat {_rect(chat)} vs largest viewport {_rect(vp)} "
+        f"classified as {got}, expected BOTTOM")
+    fraction = chat.height / float(chat.height + vp.height)
+    assert abs(fraction - 0.30) < 0.07, (
+        f"chat height fraction {fraction:.2f} far from 0.30")
+    _force_ui_redraw()
+    path = os.path.join(SHOT_DIR, "placement_nonstandard.png")
+    bpy.ops.screen.screenshot(filepath=path)
+    assert os.path.exists(path) and os.path.getsize(path) > 10000, path
+    report["notes"].append(
+        f"BOTTOM in nonstandard layout: chat={_rect(chat)} "
+        f"viewport={_rect(vp)} fraction={fraction:.2f}")
+
+
+def step_restore_nonstandard_layout():
+    """Close the chat, rejoin the second viewport away, and reopen a chat
+    in the restored layout so later stages have one to work with."""
+    _close_chat()
+    viewports = sorted((a for a in _areas() if a.type == "VIEW_3D"
+                        and a.width * a.height > 0),
+                       key=lambda a: a.width * a.height, reverse=True)
+    assert len(viewports) >= 2
+    keeper, victim = viewports[0], viewports[1]
+    with bpy.context.temp_override(window=_window(),
+                                   screen=_window().screen, area=keeper):
+        r = bpy.ops.screen.area_join(
+            source_xy=(keeper.x + keeper.width // 2,
+                       keeper.y + keeper.height // 2),
+            target_xy=(victim.x + victim.width // 2,
+                       victim.y + victim.height // 2))
+    assert r == {"FINISHED"}, r
+    report["notes"].append("nonstandard layout restored to one viewport")
+
+
+def step_mark_restore_rect():
+    viewports = [a for a in _areas()
+                 if a.type == "VIEW_3D" and a.width * a.height > 0]
+    assert len(viewports) == 1, "second viewport survived the rejoin"
+    state["restore_rect"] = _rect(viewports[0])
+
+
+def step_assert_restore_settled():
+    """Join geometry settles asynchronously — the viewport rect must be
+    stable before anything splits it again."""
+    viewports = [a for a in _areas()
+                 if a.type == "VIEW_3D" and a.width * a.height > 0]
+    assert len(viewports) == 1
+    now = _rect(viewports[0])
+    assert now == state["restore_rect"], (
+        f"viewport rect still moving: {state['restore_rect']} -> {now}")
+
+
+def step_reopen_after_restore():
+    """Reopen the chat in the restored (single-viewport) layout."""
+    result = bpy.ops.artisan.open_chat("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+
+
+def step_assert_after_restore():
+    """Placement works again after the nonstandard layout was undone."""
+    chats = _chat_areas()
+    assert len(chats) == 1, f"expected one chat, got {len(chats)}"
+    vp = _viewport()
+    got = pl.classify_side(_rect(chats[0]), _rect(vp))
+    assert got == "BOTTOM", (
+        f"chat {_rect(chats[0])} vs viewport {_rect(vp)} "
+        f"classified {got}, expected BOTTOM")
 
 
 def step_reuse_and_repeat():
@@ -532,6 +673,24 @@ STAGES = [
     (0.5, [("close_for_bottom", step_close_for_bottom)]),
     (0.5, [("open_bottom", step_open_bottom)]),
     (2.0, [("assert_bottom", step_assert_bottom)]),
+    (0.5, [("close_for_top", step_close_for_top)]),
+    (0.5, [("open_top", step_open_top)]),
+    (2.0, [("assert_top", step_assert_top)]),
+    (0.5, [("close_for_nonstandard", step_close_for_nonstandard)]),
+    (0.5, [("make_nonstandard_layout",
+            step_make_nonstandard_layout)]),
+    (1.0, [("assert_nonstandard_split",
+            step_assert_nonstandard_split)]),
+    (0.5, [("open_bottom_nonstandard",
+            step_open_bottom_nonstandard)]),
+    (2.0, [("assert_bottom_nonstandard",
+            step_assert_bottom_nonstandard)]),
+    (0.5, [("restore_nonstandard_layout",
+            step_restore_nonstandard_layout)]),
+    (1.5, [("mark_restore_rect", step_mark_restore_rect)]),
+    (1.0, [("assert_restore_settled", step_assert_restore_settled)]),
+    (0.5, [("reopen_after_restore", step_reopen_after_restore)]),
+    (2.0, [("assert_after_restore", step_assert_after_restore)]),
     (0.5, [("reuse_and_repeat", step_reuse_and_repeat)]),
     (1.0, [("user_textarea_preserved", step_user_textarea_preserved)]),
     (0.5, [("addon_reload", step_addon_reload)]),
@@ -560,6 +719,31 @@ def main():
         return 0.1
     bpy.app.timers.register(_beat, first_interval=0.1)
 
+    # stage watchdog: a reliable FAILURE exit path. bpy.app.timers
+    # callbacks must return a float interval (True/False silently kills
+    # the driver), so any hung stage — a blocked operator, a dead driver
+    # timer — is caught here by wall clock, the report is finalized with
+    # an explicit failure, and Blender quits instead of idling until the
+    # runner's external timeout.
+    t0 = _time.monotonic()
+    LIMIT_S = 150.0
+
+    def _watchdog():
+        elapsed = _time.monotonic() - t0
+        if elapsed > LIMIT_S:
+            report["steps"].append({
+                "step": ns.get("artisan_stage", "<unknown>"),
+                "ok": False,
+                "error": (f"stage watchdog: no progress for "
+                          f"{elapsed:.0f}s (limit {LIMIT_S:.0f}s)")})
+            flush()
+            print(f"[gui-place] WATCHDOG firing at {elapsed:.0f}s",
+                  flush=True)
+            bpy.ops.wm.quit_blender()
+            return None
+        return 2.0
+    bpy.app.timers.register(_watchdog, first_interval=2.0)
+
     stages = REOPEN_STAGES if os.environ.get("ARTISAN_REOPEN_BLEND") else STAGES
 
     def _make_stage(idx):
@@ -567,6 +751,7 @@ def main():
 
         def _run():
             for name, fn in steps:
+                ns["artisan_stage"] = name
                 record(name, fn)
             flush()
             if idx + 1 < len(stages):

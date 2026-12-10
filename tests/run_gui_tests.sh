@@ -21,7 +21,7 @@ echo "report      : $REPORT"
 BLENDER_USER_CONFIG="$USERCFG" \
 ARTISAN_GUI_REPORT="$REPORT" \
 ARTISAN_GUI_SHOTS="$SHOTS" \
-timeout 120 "$BLENDER" --factory-startup \
+timeout -k 5 120 "$BLENDER" --factory-startup \
     --python "$REPO_ROOT/tests/blender/test_gui_ui.py" \
     > "$LOG" 2>&1
 RUN_EXIT=$?

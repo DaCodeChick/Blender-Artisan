@@ -77,10 +77,11 @@ class ArtisanPreferences(bpy.types.AddonPreferences):
                     "creating a new area",
         items=[("LEFT", "Left of Viewport", "Vertical column left of the 3D Viewport (default)", 0),
                ("RIGHT", "Right of Viewport", "Vertical column right of the 3D Viewport", 1),
-               ("BOTTOM", "Bottom of Viewport", "Horizontal area beneath the 3D Viewport", 2),
+               ("TOP", "Top of Viewport", "Horizontal area above the 3D Viewport", 2),
+               ("BOTTOM", "Bottom of Viewport", "Horizontal area beneath the 3D Viewport", 3),
                ("REUSE", "Reuse Existing",
                 "Prefer an already-open Artisan Chat editor; fall back to "
-                "Left placement when none exists", 3)])
+                "Left placement when none exists", 4)])
     chat_width_pct: IntProperty(
         name="Chat width (%)", default=28, min=10, max=50,
         description="Width of the chat column for left/right placement, "
@@ -177,7 +178,7 @@ def draw_config_ui(layout, prefs: "ArtisanPreferences") -> None:
     box.prop(prefs, "chat_placement", text="Placement")
     if prefs.chat_placement in ("LEFT", "RIGHT"):
         box.prop(prefs, "chat_width_pct", text="Width")
-    elif prefs.chat_placement == "BOTTOM":
+    elif prefs.chat_placement in ("TOP", "BOTTOM"):
         box.prop(prefs, "chat_height_pct", text="Height")
     place_note = box.row()
     place_note.label(text="Applies to new chats only.", icon="INFO")

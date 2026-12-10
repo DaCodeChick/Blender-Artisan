@@ -384,6 +384,10 @@ def test_chat_operators_registered():
     # the placement override must exist on the operator and the scene props
     rna = bpy.ops.artisan.open_chat.get_rna_type()
     assert "placement" in [p.identifier for p in rna.properties]
+    # all four directions plus reuse are offered
+    placement_items = {i.identifier for i in
+                       rna.properties["placement"].enum_items}
+    assert placement_items >= {"LEFT", "RIGHT", "TOP", "BOTTOM", "REUSE"}
 
 
 def test_open_chat_fallback_without_window():

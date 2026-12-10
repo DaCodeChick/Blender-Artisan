@@ -427,12 +427,14 @@ def _text_areas():
 
 
 # ---------------------------------------------------------------------------
-# placement (area_split semantics verified against Blender 5.3.1 source and
-# empirically — see core/placement.py)
+# placement (area_split semantics verified against Blender 5.3.1 source
+# and empirically across three layouts — see core/placement.py; note
+# Area rects use a bottom-left origin, y grows upward)
 # ---------------------------------------------------------------------------
 
 _PLACEMENT_TICK_INTERVAL = 0.1
 _PLACEMENT_TIMEOUT_S = 5.0
+_PLACEMENT_MAX_ATTEMPTS = 2
 _pending_placement: Optional[dict] = None
 
 
@@ -455,13 +457,35 @@ def _area_by_pointer(window, pointer):
     return None
 
 
+def _remove_area(window, victim, keeper):
+    """Remove ``victim`` by joining it into ``keeper`` (supported op).
+
+    ``screen.area_join`` keeps the area under ``source_xy`` and deletes
+    the one under ``target_xy`` (verified in screen_ops.cc); both points
+    share the bottom-left-origin coordinate system of ``Area`` rects.
+    """
+    with bpy.context.temp_override(window=window,
+                                   screen=window.screen, area=keeper):
+        return bpy.ops.screen.area_join(
+            source_xy=(keeper.x + keeper.width // 2,
+                       keeper.y + keeper.height // 2),
+            target_xy=(victim.x + victim.width // 2,
+                       victim.y + victim.height // 2))
+
+
 def _placement_tick():
     """Main-thread verification tick.
 
     ``area_split`` reports the new area's rect as (0, 0, 0, 0) until the
     layout settles asynchronously, so the conversion + side verification
     happens here, on later ticks, using real geometry — never area-list
-    ordering or hardcoded coordinates.
+    ordering or hardcoded coordinates, and never the split factor alone.
+
+    If the split landed on the wrong side, the misplaced area is removed
+    with ``area_join`` (restoring the original layout) and the split is
+    retried once with the reciprocal factor. A second failure removes
+    the area again and reports an explicit error instead of silently
+    accepting an incorrect placement.
     """
     global _pending_placement
     p = _pending_placement
@@ -485,58 +509,79 @@ def _placement_tick():
             return None
         return _PLACEMENT_TICK_INTERVAL
 
-    # geometry has settled — convert and verify the actual side
-    area.type = "TEXT_EDITOR"
-    space = area.spaces.active
-    space.text = get_log_text()
-    space.show_region_ui = True
-    mark_dirty()
-
+    # geometry has settled — verify the actual side from real rects
     viewport = _area_by_pointer(window, p["viewport_ptr"])
     side = None
     if viewport is not None and viewport.width > 0:
         side = placement_rules.classify_side(
             (area.x, area.y, area.width, area.height),
             (viewport.x, viewport.y, viewport.width, viewport.height))
-        if side != p["side"]:
-            side = _repair_side(window, area, viewport, p["side"])
+
+    if side != p["side"]:
+        from . import ui_log as _ul
+        if p["attempt"] < _PLACEMENT_MAX_ATTEMPTS:
+            # remove the misplaced area, restoring the original layout,
+            # then retry with the reciprocal split factor
+            _ul.push(f"chat landed {side or 'nowhere'} instead of "
+                     f"{p['side'].lower()}; retrying placement",
+                     "warn")
+            if viewport is not None:
+                try:
+                    _remove_area(window, area, viewport)
+                except Exception as exc:  # noqa: BLE001
+                    _ul.push(f"chat placement repair failed: {exc}",
+                             "error")
+                    _pending_placement = None
+                    return None
+            p["attempt"] += 1
+            direction, factor = placement_rules.split_params(
+                p["side"], p["width_pct"], p["height_pct"],
+                inverse=True)
+            before = {a.as_pointer() for a in window.screen.areas}
+            try:
+                with bpy.context.temp_override(
+                        window=window, screen=window.screen,
+                        area=viewport,
+                        region=viewport.regions[0]):
+                    bpy.ops.screen.area_split(
+                        direction=direction, factor=factor,
+                        cursor=(0, 0))
+            except Exception as exc:  # noqa: BLE001
+                _ul.push(f"chat placement retry failed: {exc}", "error")
+                _pending_placement = None
+                return None
+            retry_area = next((a for a in window.screen.areas
+                               if a.as_pointer() not in before), None)
+            if retry_area is None:
+                _ul.push("chat placement retry failed: Blender refused "
+                         "to re-split the viewport", "error")
+                _pending_placement = None
+                return None
+            p["area_ptr"] = retry_area.as_pointer()
+            p["started_at"] = time.time()
+            return _PLACEMENT_TICK_INTERVAL
+        # out of attempts — remove the misplaced area and report clearly
+        if viewport is not None:
+            try:
+                _remove_area(window, area, viewport)
+            except Exception:  # noqa: BLE001
+                pass
+        _ul.push(f"chat placement failed: Blender placed the new area "
+                 f"{side or 'nowhere'} instead of {p['side'].lower()} "
+                 f"twice; the layout was left unchanged", "error")
+        _pending_placement = None
+        return None
+
+    # correct side — convert the area and hand it to the chat
+    area.type = "TEXT_EDITOR"
+    space = area.spaces.active
+    space.text = get_log_text()
+    space.show_region_ui = True
+    mark_dirty()
+    ui_log.push(f"Artisan Chat opened {p['side'].lower()} of the "
+                f"viewport", "info")
     _pending_placement = None
-    if side == p["side"]:
-        ui_log.push(f"Artisan Chat opened {p['side'].lower()} of the "
-                    f"viewport", "info")
-    else:
-        ui_log.push(f"Artisan Chat opened, but landed on an unexpected "
-                    f"side ({side or 'unknown'} instead of {p['side']}); "
-                    f"drag its boundary to adjust", "warn")
     return None
-
-
-def _repair_side(window, chat_area, viewport, want):
-    """Best-effort fix when the split landed on the wrong side.
-
-    ``area_swap`` exchanges the *spaces* of the two areas adjacent to a
-    boundary cursor (geometry unchanged), which moves the chat to the
-    other slot. Returns the resulting side, or None on failure.
-    """
-    from . import ui_log
-    a = (chat_area.x, chat_area.y, chat_area.width, chat_area.height)
-    v = (viewport.x, viewport.y, viewport.width, viewport.height)
-    cursor = placement_rules.boundary_cursor(a, v)
-    if cursor is None:
-        return None
-    try:
-        with bpy.context.temp_override(window=window, screen=window.screen,
-                                       area=viewport,
-                                       region=viewport.regions[0]):
-            result = bpy.ops.screen.area_swap(cursor=cursor)
-    except Exception as exc:  # noqa: BLE001
-        ui_log.push(f"chat placement repair failed: {exc}", "warn")
-        return None
-    if result != {"FINISHED"}:
-        return None
-    return placement_rules.classify_side(
-        (chat_area.x, chat_area.y, chat_area.width, chat_area.height),
-        (viewport.x, viewport.y, viewport.width, viewport.height))
 
 
 class ARTISAN_OT_open_chat(bpy.types.Operator):
@@ -551,9 +596,10 @@ class ARTISAN_OT_open_chat(bpy.types.Operator):
         items=[("DEFAULT", "Use Preference", "", 0),
                ("LEFT", "Left of Viewport", "", 1),
                ("RIGHT", "Right of Viewport", "", 2),
-               ("BOTTOM", "Bottom of Viewport", "", 3),
+               ("TOP", "Top of Viewport", "", 3),
+               ("BOTTOM", "Bottom of Viewport", "", 4),
                ("REUSE", "Reuse Existing",
-                "Only reuse an already-open chat", 4)])
+                "Only reuse an already-open chat", 5)])
 
     def execute(self, context):
         global _pending_placement
@@ -638,6 +684,9 @@ class ARTISAN_OT_open_chat(bpy.types.Operator):
             "viewport_ptr": viewport.as_pointer(),
             "window_index": window_index,
             "side": want,
+            "width_pct": width_pct,
+            "height_pct": height_pct,
+            "attempt": 1,
             "started_at": time.time(),
         }
         if not bpy.app.timers.is_registered(_placement_tick):
