@@ -1,0 +1,179 @@
+# Blender Artisan
+
+A **Blender-native AI agent harness**. The addon *is* the harness: it manages
+inference, reasoning state, operation discovery/execution, visual evaluation,
+and persistent project state directly inside Blender. No MCP, no external
+agent orchestration — the language model supplies the reasoning, the addon
+supplies the infrastructure.
+
+Target: Blender **5.3.x (tested on 5.3.1, macOS Apple Silicon)**; the
+`bl_info` floor declares 4.2 but older versions are not tested.
+Model-agnostic: any OpenAI-compatible endpoint (LM Studio, oMLX, etc.).
+
+## Architecture
+
+```
+blender_artisan/
+├── core/          Pure python (no bpy — unit-testable everywhere)
+│   ├── params.py      Typed parameter specs + strict validation
+│   ├── registry.py    Operation registry: discover / describe / execute
+│   ├── project.py     Persistent project state (objectives, history,
+│   │                  revisions, evaluations, checkpoints) → project.json
+│   └── errors.py      Structured errors with stable machine-readable codes
+├── engine/        Pure geometry algorithms (no bpy)
+│   ├── deform.py      Radial falloff fields, local inflate/move/shrink,
+│   │                  localized Laplacian smoothing
+│   ├── organic.py     Seeded multi-lobe + value-noise radial displacement
+│   └── metrics.py     Bounding boxes, proportions, volume/area, mirror
+│                      symmetry (quantized spatial hash)
+├── llm/           Model integration (stdlib urllib only)
+│   ├── config.py      Explicit endpoint capability declarations
+│   ├── parsing.py     Response normalization + JSON recovery from
+│   │                  malformed/model-prose output
+│   └── client.py      Blocking client + BackgroundLLM threaded worker
+├── agent/         Harness core (pure python, injectable runners)
+│   ├── tools.py       The 7 generic tools: discover, describe, execute,
+│   │                  inspect, evaluate, checkpoint, finish
+│   ├── prompts.py     Compact system prompts (namespace census only —
+│   │                  the operation catalog never rides in requests)
+│   └── session.py     State machine: budgets, compaction, approvals,
+│                      cancellation, honest vision degradation
+└── bridge/        The only package that imports bpy
+    ├── addon_prefs.py Endpoint + capability configuration
+    ├── services.py    Scene inspection, diagnostic rendering, checkpoints
+    ├── register_ops.py Operation catalog (bmesh-backed)
+    ├── session_bridge.py bpy.app.timers main-thread driver
+    └── ui.py          Sidebar panel (task input, controls, log, approvals)
+```
+
+### Threading model
+
+- **Inference** runs on a daemon worker thread (`BackgroundLLM`); the main
+  thread only polls it — the UI never blocks on network I/O.
+- **Tool execution** happens on Blender's main thread, one tool per timer
+  tick, so cancellation, approvals, and budgets are enforced at cooperative
+  boundaries between operations (a Python timeout cannot safely interrupt an
+  arbitrary Blender operation — recovery is designed around this).
+
+### The internal API
+
+The model sees exactly seven generic tools. Modeling capability is reached
+through `execute` with on-demand schema retrieval:
+
+```
+discover(namespace?, query?)   -> compact operation summaries
+describe(operation)            -> full typed parameter schema
+execute(operation, parameters) -> {ok, data | error, warnings, duration_ms}
+inspect(target?)               -> scene inventory / measured object report
+evaluate(target, kind)         -> renders (vision) or metrics (always)
+checkpoint(action, ...)        -> save / list / restore scene checkpoints
+finish(success, summary)       -> end the task honestly
+```
+
+Every execution is validated against its schema, gated on preconditions and
+destructiveness, logged into the persistent project database, and versioned.
+
+### Persistent project state
+
+`<project_dir>/project.json` (default: `<blend dir>/.artisan/`) records
+objectives, constraints, stable object identities, the full operation
+history, geometry revisions, evaluation results, and the checkpoint index.
+Checkpoints are real `.blend` copies under `.artisan/checkpoints/`;
+renders go to `.artisan/renders/`. The LLM transcript is never the source
+of truth.
+
+## Installation
+
+1. Zip the `blender_artisan/` folder (or point Blender at the repo).
+2. Blender → Preferences → Add-ons → Install… → select the zip → enable
+   **Blender Artisan**.
+3. Open the 3D Viewport sidebar (N) → **Artisan** tab.
+4. In Add-on Preferences, set your endpoint **Base URL** (e.g.
+   `http://localhost:1234/v1`), **Model**, and declare its capabilities
+   (tools / vision / JSON mode) explicitly — the harness never guesses.
+   Use **Probe Endpoint** in the panel to verify reachability and list
+   served model ids.
+
+## Running a task
+
+1. Type a modeling task in the Artisan panel, press **Start Task**.
+2. The agent observes the scene, discovers operations, reads schemas, and
+   executes them step by step. Watch the log.
+3. Destructive operations pause for **Approve / Reject** (configurable).
+4. **Pause / Resume / Cancel** are available at any time.
+5. When the agent calls `finish`, the summary appears in the log.
+
+If the configured model has no vision capability, renders are still written
+to disk but the harness explicitly tells the model they were *not* sent —
+visual evaluation is never faked; geometric metrics are used instead.
+
+## Current operation catalog (Milestone 1)
+
+| Namespace | Operations |
+|---|---|
+| scene | `list_objects` |
+| mesh | `primitive_add`, `create_organic`, `measure`, `inspect`, `symmetry`, `voxel_remesh`, `shade_smooth`, `duplicate`, `delete` |
+| sculpt | `local_deform` (inflate/move/shrink w/ falloff + displacement cap), `smooth_region` (localized Laplacian), `blend_masses` (voxel merge + relax) |
+| render | `views` (front/side/rear/left/top/three_quarter diagnostic renders) |
+| checkpoint | `save`, `list`, `restore` |
+
+All geometry operations are backed by real algorithms (falloff-weighted
+displacement fields, seeded organic shape fields, voxel remeshing, measured
+symmetry/volume/proportion metrics) — not renamed primitive transforms.
+`mesh.create_organic` is deterministic per seed, so revisions are
+reproducible.
+
+## Testing
+
+Pure-python suite (no Blender needed):
+
+```bash
+uv run pytest          # 74 tests: validation, registry, engine math,
+                       # LLM parsing/recovery, HTTP client, project state,
+                       # agent session state machine (fakes), approvals
+```
+
+Blender integration suite (headless, real Blender):
+
+```bash
+./tests/run_blender_tests.sh        # or: blender --background --python tests/blender/test_ops_blender.py
+```
+
+Covers: catalog registration, deterministic organic mesh creation,
+region-limited deformation (verified no falloff leak), local smoothing,
+measurement/inspection/symmetry, voxel blend watertightness, validation
+error envelopes, checkpoint save/restore round-trip, diagnostic rendering,
+addon register/unregister, and a scripted end-to-end agent session over the
+real tool runner.
+
+## Verified functionality (Blender 5.3.1, macOS arm64)
+
+- All 74 pure tests and all 11 headless Blender integration checks pass.
+- Addon registers/unregisters cleanly inside Blender (panel, operators,
+  scene properties, preferences).
+- Checkpoints are real blend files; restore rolls the scene back exactly.
+- Diagnostic renders (front/three-quarter/etc.) render headlessly.
+
+### Known limitations
+
+- Live GUI session against a real inference server has not been exercised
+  in CI here (needs a running endpoint); the client is covered against a
+  local fake OpenAI-compatible server.
+- No reference-image system yet (Milestone 2): entity/reference tracking
+  fields exist in project state, but image ingestion is not implemented.
+- Wireframe/clay render modes, silhouette comparison, and landmark metrics
+  are not yet implemented; current renders are shaded solid views.
+- Only one concurrent agent session; single-scene projects.
+- `checkpoint.restore` reopens the blend file, discarding unsaved changes
+  (gated behind user approval).
+
+## Next milestone (proposed)
+
+1. Reference-image management: ingest images, entity/reference associations,
+   multi-view bookkeeping; feed references into vision evaluations.
+2. richer sculpt vocabulary: crease/carve with controlled falloff,
+   proportional landmark protection, mirrored deformation.
+3. Silhouette + landmark comparison against references; objective
+   evaluation deltas driving the correction loop.
+4. Streaming inference display and richer conversation UI.
+5. Hard-surface ops: parametric extrusion/inset/boolean construction set.
