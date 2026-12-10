@@ -130,6 +130,34 @@ multiline input, and zero third-party dependencies.
   provider-specific parsing lives in `llm/streaming.py` behind the same
   `LLMClient` adapter.
 
+#### Display modes
+
+The **Display** setting (Chat Workspace config, also in the Artisan Chat
+N-panel) controls information density. Modes filter the *structured*
+event history at render time — nothing is deleted from the underlying
+entries, so switching modes restores full detail immediately, even
+mid-stream:
+
+| Mode | Shows | Hides |
+|---|---|---|
+| **Clean** | conversation, errors, approvals, compact activity | tool calls, JSON, reasoning, state/diagnostic lines |
+| **Balanced** (default) | + exposed reasoning, compact tool summaries (name/status/duration), one-line tool errors | raw JSON, arguments, verbose results, state/diagnostics |
+| **Debug** | everything: arguments, raw results, state transitions, diagnostics, usage | — (full payloads under the Verbose toggle) |
+
+Reasoning is only ever shown when the endpoint actually exposes it —
+never synthesized, never relabeled; it renders visually distinct from the
+assistant's reply and survives mode switches and conversation restore.
+
+#### Open / Close toggle
+
+The sidebar button is state-aware: **Open Chat** when no chat area
+exists, **Close Chat** when one does (the label follows manual closure
+or editor-type changes too). Closing removes only the Artisan-managed
+area (`area_close`, with an `area_join` fallback) — the session, inference
+in flight, conversation history, scene, and unrelated editors are all
+untouched, and reopening reconnects to the same conversation at the
+configured placement.
+
 #### Chat placement
 
 The **Chat Placement** preference (Configuration → Chat Workspace, also
@@ -238,9 +266,9 @@ it. Screenshots land in a temp dir reported at the end of the run.
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 134 pure tests, all 17 headless Blender integration checks, all 16
-  GUI verification steps, and all 14 GUI placement steps (two-process
-  suite including project reopen) pass.
+- All 144 pure tests, all 18 headless Blender integration checks, all 16
+  GUI verification steps, and all 20 GUI chat-workspace steps (two
+  processes, including project reopen) pass.
 - Addon registers/unregisters cleanly inside Blender (panel, operators,
   scene properties, preferences).
 - UI logging is centralized in `bridge/ui_log.py`: thread-safe queue on
@@ -273,6 +301,12 @@ it. Screenshots land in a temp dir reported at the end of the run.
   Editor with user work is never adopted or overwritten; addon reload
   and a fresh-process project reopen both reconnect the existing chat
   without duplication.
+- Display modes are verified end-to-end in the GUI with marker events:
+  Clean/Balanced never render raw tool JSON; Debug restores everything
+  after Clean; errors and approvals are visible in every mode; toggle
+  close/reopen preserves the session object (sentinel-verified), the
+  conversation, the viewport, and unrelated editors; manual editor-type
+  changes are detected and the toggle adapts.
 
 ### Known limitations
 

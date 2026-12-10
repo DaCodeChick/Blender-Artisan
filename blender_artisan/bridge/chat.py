@@ -43,6 +43,7 @@ _last_rendered = ""
 _timer_running = False
 _streaming = False
 _last_request_at = 0.0
+_last_presence: Optional[bool] = None
 
 
 def mark_dirty() -> None:
@@ -262,9 +263,14 @@ def render() -> None:
 
     verbose = bool(getattr(bpy.context.scene, "artisan", None)
                    and bpy.context.scene.artisan.chat_verbose)
+    try:
+        mode = addon_prefs.get_prefs().chat_display_mode
+    except RuntimeError:
+        mode = chat_render.DEFAULT_MODE
 
     text = chat_render.render_chat(
         entries,
+        mode=mode,
         model=model, effort=effort, state=state,
         elapsed_s=elapsed,
         iterations=session.iterations if session else 0,
@@ -280,7 +286,7 @@ def render() -> None:
                        "to continue."
                        if session is not None and session.restored else None),
     )
-    if usage:
+    if usage and mode == "DEBUG":
         text += f"\nlast reported usage: {chat_render._one_line(usage)}\n"
 
     if text == _last_rendered:
@@ -301,7 +307,16 @@ def render() -> None:
 
 
 def _render_tick() -> Optional[float]:
-    global _dirty
+    global _dirty, _last_presence
+    # keep Open/Close Chat toggle labels current even when the user
+    # closed the chat manually or changed its editor type
+    presence = find_chat_area()[0] is not None
+    if presence != _last_presence:
+        _last_presence = presence
+        for window in _iter_windows():
+            for area in window.screen.areas:
+                if area.type in ("VIEW_3D", "TEXT_EDITOR"):
+                    area.tag_redraw()
     if _dirty:
         _dirty = False
         try:
@@ -367,7 +382,7 @@ class TEXT_EDITOR_PT_artisan_chat(bpy.types.Panel):
             row.operator("artisan.reject", icon="X", text="Reject")
 
         row = col.row(align=True)
-        row.operator("artisan.chat_write", icon="GREP_PENCIL",
+        row.operator("artisan.chat_write", icon="GREASEPENCIL",
                      text="Write")
         row.operator("artisan.chat_send", icon="PLAY", text="Send")
 
@@ -386,12 +401,18 @@ class TEXT_EDITOR_PT_artisan_chat(bpy.types.Panel):
             row.operator("artisan.cancel_task", icon="CANCEL", text="Cancel")
 
         layout.separator()
+        try:
+            prefs = addon_prefs.get_prefs()
+            row = layout.row()
+            row.prop(prefs, "chat_display_mode", text="View")
+        except RuntimeError:
+            pass
         row = layout.row()
         row.prop(context.scene.artisan, "chat_verbose",
                  toggle=True, icon="CONSOLE")
         row.operator("artisan.chat_restore", icon="RECOVER_LAST",
                      text="Restore")
-        col.operator("artisan.open_chat", icon="TEXT", text="Show Chat")
+        col.operator("artisan.close_chat", icon="X", text="Close Chat")
 
 
 # ---------------------------------------------------------------------------
@@ -625,6 +646,75 @@ class ARTISAN_OT_open_chat(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ARTISAN_OT_close_chat(bpy.types.Operator):
+    bl_idname = "artisan.close_chat"
+    bl_label = "Close Artisan Chat"
+    bl_description = ("Close only the Artisan-managed chat area — the "
+                      "session, conversation history, and scene are "
+                      "preserved; reopening reconnects")
+
+    def execute(self, context):
+        from . import ui_log
+        area, _space = find_chat_area()
+        if area is None:
+            self.report({"INFO"}, "No Artisan Chat area is open")
+            return {"CANCELLED"}
+        window = next((w for w in _iter_windows()
+                       if any(a.as_pointer() == area.as_pointer()
+                              for a in w.screen.areas)), None)
+        if window is None:
+            self.report({"ERROR"}, "Chat area is no longer on any screen")
+            return {"CANCELLED"}
+        region = area.regions[0] if area.regions else None
+        result = None
+        try:
+            with bpy.context.temp_override(window=window,
+                                           screen=window.screen,
+                                           area=area, region=region):
+                result = bpy.ops.screen.area_close("EXEC_DEFAULT")
+        except Exception as exc:  # noqa: BLE001
+            ui_log.push(f"chat close failed: {exc}", "error")
+        if result != {"FINISHED"}:
+            # fallback: join the chat area into the viewport (join deletes
+            # the target area and keeps the source, verified in 5.3 source)
+            viewport = _find_viewport()[0]
+            if viewport is not None:
+                try:
+                    with bpy.context.temp_override(window=window,
+                                                   screen=window.screen):
+                        result = bpy.ops.screen.area_join(
+                            "EXEC_DEFAULT",
+                            source_xy=(viewport.x + viewport.width // 2,
+                                       viewport.y + viewport.height // 2),
+                            target_xy=(area.x + area.width // 2,
+                                       area.y + area.height // 2))
+                except Exception as exc:  # noqa: BLE001
+                    ui_log.push(f"chat close fallback failed: {exc}",
+                                "error")
+        if result != {"FINISHED"}:
+            self.report(
+                {"ERROR"},
+                "Could not close the chat area automatically; close the "
+                "editor manually (right-click header → Close)")
+            return {"CANCELLED"}
+        ui_log.push("Artisan Chat closed — session, history and scene "
+                    "are preserved", "info")
+        mark_dirty()
+        return {"FINISHED"}
+
+
+class ARTISAN_OT_toggle_chat(bpy.types.Operator):
+    bl_idname = "artisan.toggle_chat"
+    bl_label = "Toggle Artisan Chat"
+    bl_description = "Open the Artisan Chat, or close it if already open"
+
+    def execute(self, context):
+        area, _space = find_chat_area()
+        if area is not None:
+            return bpy.ops.artisan.close_chat("EXEC_DEFAULT")
+        return bpy.ops.artisan.open_chat("EXEC_DEFAULT")
+
+
 class ARTISAN_OT_chat_write(bpy.types.Operator):
     bl_idname = "artisan.chat_write"
     bl_label = "Write Message"
@@ -743,6 +833,8 @@ class ARTISAN_OT_chat_restore(bpy.types.Operator):
 _CLASSES = (
     TEXT_EDITOR_PT_artisan_chat,
     ARTISAN_OT_open_chat,
+    ARTISAN_OT_close_chat,
+    ARTISAN_OT_toggle_chat,
     ARTISAN_OT_chat_write,
     ARTISAN_OT_chat_send,
     ARTISAN_OT_chat_interrupt,

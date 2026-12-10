@@ -105,9 +105,12 @@ class VIEW3D_PT_artisan(bpy.types.Panel):
                 props.probe_state, "INFO")
             probe_row.label(text=_wrap(props.probe_message), icon=icon)
 
-        # checkpoint quick actions
+        # chat workspace toggle (state-aware: Open Chat / Close Chat)
+        from . import chat as chat_mod
+        has_chat = chat_mod.find_chat_area()[0] is not None
         row = layout.row(align=True)
-        row.operator("artisan.open_chat", icon="TEXT", text="Open Chat")
+        row.operator("artisan.toggle_chat", icon="TEXT",
+                     text="Close Chat" if has_chat else "Open Chat")
         row.operator("artisan.save_checkpoint", icon="FAKE_USER_ON",
                      text="Checkpoint")
         row = layout.row(align=True)

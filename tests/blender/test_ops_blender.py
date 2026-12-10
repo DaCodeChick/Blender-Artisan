@@ -377,8 +377,9 @@ def test_chat_render_and_text_blocks():
 
 
 def test_chat_operators_registered():
-    for op in ("open_chat", "chat_write", "chat_send", "chat_interrupt",
-               "chat_retry", "chat_restore"):
+    for op in ("open_chat", "close_chat", "toggle_chat", "chat_write",
+               "chat_send", "chat_interrupt", "chat_retry",
+               "chat_restore"):
         assert hasattr(bpy.ops.artisan, op), f"artisan.{op} not registered"
     # the placement override must exist on the operator and the scene props
     rna = bpy.ops.artisan.open_chat.get_rna_type()
@@ -412,6 +413,27 @@ def test_open_chat_fallback_without_window():
     chat_mod._PLACEMENT_TIMEOUT_S = 0.0
     chat_mod._placement_tick()
     assert chat_mod.find_chat_area()[0] is None
+
+
+def test_chat_close_and_display_mode_defaults():
+    """Close without an open chat is graceful; Balanced is the default
+    display mode; the mode enum lives on the addon preferences."""
+    from blender_artisan.bridge import chat as chat_mod
+    from blender_artisan.bridge.addon_prefs import ArtisanPreferences
+    result = bpy.ops.artisan.close_chat("EXEC_DEFAULT")
+    assert result == {"CANCELLED"}, result
+    rna = ArtisanPreferences.bl_rna.properties
+    assert "chat_display_mode" in rna
+    prop = rna["chat_display_mode"]
+    assert prop.default == "BALANCED"
+    assert {i.identifier for i in prop.enum_items} >= {"CLEAN", "BALANCED",
+                                                       "DEBUG"}
+    # toggle with no chat open delegates to open_chat (which schedules
+    # async placement) and never crashes
+    result = bpy.ops.artisan.toggle_chat("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+    chat_mod._PLACEMENT_TIMEOUT_S = 0.0
+    chat_mod._placement_tick()
 
 
 def test_conversational_followup_in_blender():
@@ -669,6 +691,8 @@ def main():
     check("chat_operators_registered", test_chat_operators_registered)
     check("open_chat_fallback_without_window",
           test_open_chat_fallback_without_window)
+    check("chat_close_and_display_mode_defaults",
+          test_chat_close_and_display_mode_defaults)
     check("conversational_followup_in_blender",
           test_conversational_followup_in_blender)
     check("background_streaming_in_blender", test_background_streaming_in_blender)

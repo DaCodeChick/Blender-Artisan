@@ -296,6 +296,196 @@ def step_addon_reload():
     report["notes"].append("addon reload reconnected the existing chat")
 
 
+def _chat_mod():
+    return sys.modules["blender_artisan.bridge.chat"]
+
+
+def _render_mode(mode):
+    """Force a full re-render in the given display mode; return the text."""
+    chat_mod = _chat_mod()
+    _prefs().chat_display_mode = mode
+    chat_mod._last_rendered = ""  # force rewrite
+    chat_mod.render()
+    return bpy.data.texts["ArtisanChatLog"].as_string()
+
+
+def _seed_marker_timeline():
+    """Seed one distinctive entry per structured event kind."""
+    from types import SimpleNamespace
+    chat_mod = _chat_mod()
+    chat_mod.reset_timeline()
+    events = [
+        SimpleNamespace(kind="user", message="MARK_USER narrow the jaw",
+                        data=None),
+        SimpleNamespace(kind="assistant", message="ok",
+                        data={"text": "MARK_REPLY jaw narrowed",
+                              "reasoning": "MARK_REASON thinking",
+                              "usage": {"total_tokens": 5}}),
+        SimpleNamespace(kind="tool", message="fake.op",
+                        data={"tool": "execute", "operation": "fake.op",
+                              "arguments": {"operation": "fake.op",
+                                            "parameters":
+                                                {"p": "MARK_ARGS"}},
+                              "ok": True, "duration_s": 0.2,
+                              "summary": '{"m": "MARK_SUMMARY"}',
+                              "payload": {"raw": "MARK_PAYLOAD"}}),
+        SimpleNamespace(kind="state", message="MARK_STATE idle->requesting",
+                        data=None),
+        SimpleNamespace(kind="log",
+                        message="MARK_DIAG namespace inventory", data=None),
+        SimpleNamespace(kind="error", message="MARK_ERROR transport blip",
+                        data=None),
+        SimpleNamespace(kind="approval", message="MARK_APPROVAL delete?",
+                        data={"operation": "mesh.delete"}),
+    ]
+    for ev in events:
+        chat_mod.on_session_event(ev)
+    chat_mod.on_stream_event({"type": "reasoning",
+                              "text": "MARK_LIVE_REASON"})
+    chat_mod.on_stream_event({"type": "content", "text": "MARK_LIVE_TEXT"})
+
+
+def step_display_modes():
+    """Clean/Balanced/Debug filter the structured history at render time;
+    Clean and Balanced never show raw tool JSON; switching modes restores
+    full detail immediately."""
+    _seed_marker_timeline()
+
+    clean = _render_mode("CLEAN")
+    for m in ("MARK_USER", "MARK_REPLY", "MARK_ERROR", "MARK_APPROVAL",
+              "MARK_LIVE_TEXT"):
+        assert m in clean, f"CLEAN must show {m}"
+    for m in ("MARK_REASON", "⚙", "MARK_ARGS", "MARK_PAYLOAD",
+              "MARK_SUMMARY", "MARK_STATE", "MARK_DIAG",
+              "MARK_LIVE_REASON", "args:", "full payload:"):
+        assert m not in clean, f"CLEAN must hide {m}"
+
+    balanced = _render_mode("BALANCED")
+    for m in ("MARK_REASON", "⚙ fake.op", "✓", "MARK_ERROR",
+              "MARK_APPROVAL", "MARK_USER"):
+        assert m in balanced, f"BALANCED must show {m}"
+    for m in ("MARK_ARGS", "MARK_PAYLOAD", "MARK_SUMMARY", "MARK_STATE",
+              "MARK_DIAG", "args:", "full payload:"):
+        assert m not in balanced, f"BALANCED must hide {m}"
+
+    debug = _render_mode("DEBUG")
+    for m in ("MARK_REASON", "⚙ fake.op", "MARK_ARGS", "MARK_SUMMARY",
+              "MARK_STATE", "MARK_DIAG", "MARK_LIVE_REASON", "MARK_ERROR",
+              "MARK_APPROVAL"):
+        assert m in debug, f"DEBUG must show {m}"
+    assert "MARK_PAYLOAD" not in debug  # payload needs the verbose toggle
+    bpy.context.scene.artisan.chat_verbose = True
+    debug = _render_mode("DEBUG")
+    assert "MARK_PAYLOAD" in debug and "full payload:" in debug
+
+    # switching away from Clean and back loses nothing
+    again = _render_mode("DEBUG")
+    assert "MARK_PAYLOAD" in again and "MARK_ARGS" in again
+    bpy.context.scene.artisan.chat_verbose = False
+    # clear the live-stream buffer so later steps start clean
+    chat_mod = _chat_mod()
+    chat_mod._live["content"] = ""
+    chat_mod._live["reasoning"] = ""
+    chat_mod._streaming = False
+    report["notes"].append("display modes filter/restore correctly "
+                           "(clean hides tool JSON in both quiet modes)")
+
+
+def step_toggle_close():
+    """Close Chat closes only the chat area; session, history, viewport,
+    and unrelated editors survive."""
+    chat_mod = _chat_mod()
+    sb = sys.modules["blender_artisan.bridge.session_bridge"]
+    # sentinel proves close/reopen never touch the session object;
+    # shaped like an in-flight session so the renderer can read it
+    from types import SimpleNamespace
+    sentinel = SimpleNamespace(
+        state=SimpleNamespace(value="requesting"),
+        iterations=1, config=SimpleNamespace(max_iterations=25),
+        messages=[{"role": "user", "content": "MARK_USER narrow the jaw"}],
+        queued_count=0, restored=False)
+    old_session = sb._session
+    sb._session = sentinel
+    state["sentinel"] = sentinel
+    state["old_session"] = old_session
+
+    assert chat_mod.find_chat_area()[0] is not None, "no chat to close"
+    result = bpy.ops.artisan.toggle_chat("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+    assert chat_mod.find_chat_area()[0] is None, "chat still open"
+    # viewport and unrelated editors preserved
+    assert _viewport() is not None, "viewport destroyed by close"
+    assert any(a.type == "TEXT_EDITOR"
+               for a in _areas()), "user Text Editor destroyed"
+    # session and conversation preserved
+    assert sb.get_session() is sentinel, "session object changed on close"
+    body = bpy.data.texts["ArtisanChatLog"].as_string()
+    assert "MARK_USER" in body, "conversation history lost on close"
+    report["notes"].append("toggle-close preserved session/history/viewport")
+
+
+def step_toggle_reopen():
+    """Reopen via the toggle (asynchronous placement)."""
+    # earlier stages left the preference on BOTTOM; the reopen must
+    # honor whatever placement is configured
+    _prefs().chat_placement = "LEFT"
+    result = bpy.ops.artisan.toggle_chat("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+
+
+def step_toggle_reopen_verified():
+    chat_mod = _chat_mod()
+    sb = sys.modules["blender_artisan.bridge.session_bridge"]
+    area, _space = chat_mod.find_chat_area()
+    assert area is not None, "chat did not reappear after reopen"
+    vp = _viewport()
+    side = pl.classify_side(_rect(area), _rect(vp))
+    assert side == "LEFT", f"reopened chat placed {side}, expected LEFT"
+    assert sb.get_session() is state["sentinel"], \
+        "session object changed across close/reopen"
+    # conversation reconnected: the render timer refills the area
+    chat_mod._last_rendered = ""
+    chat_mod.render()
+    body = bpy.data.texts["ArtisanChatLog"].as_string()
+    assert "MARK_USER" in body, "reopened chat lost the conversation"
+    assert "MARK_REPLY" in body
+    _force_ui_redraw()
+    path = os.path.join(SHOT_DIR, "chat_reopened.png")
+    bpy.ops.screen.screenshot(filepath=path)
+    assert os.path.exists(path) and os.path.getsize(path) > 10000
+    # restore the real session reference
+    sb._session = state.pop("old_session", None)
+    report["notes"].append(
+        f"reopened chat reconnected at {side} placement; "
+        f"screenshot={path}")
+
+
+def step_manual_close():
+    """If the user manually changes the chat editor's type, chat detection
+    drops it and the toggle opens a fresh chat instead."""
+    chat_mod = _chat_mod()
+    area, _space = chat_mod.find_chat_area()
+    assert area is not None
+    area.type = "CONSOLE"  # manual editor-type change
+    _force_ui_redraw()
+    assert chat_mod.find_chat_area()[0] is None, \
+        "chat detection ignored the manual editor-type change"
+    state["console_area_id"] = None
+    result = bpy.ops.artisan.toggle_chat("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+
+
+def step_manual_reopen_verified():
+    chat_mod = _chat_mod()
+    areas = _chat_areas()
+    assert len(areas) == 1, f"expected one fresh chat, got {len(areas)}"
+    # the manually changed editor was left alone (not reused/overwritten)
+    console = [a for a in _areas() if a.type == "CONSOLE"]
+    assert console, "manually changed editor vanished"
+    report["notes"].append("manual editor-type change detected; fresh "
+                           "chat opened; unrelated editor untouched")
+
+
 def step_save_for_reopen():
     """Save the project; the reopen half of this test runs in a FRESH
     Blender process (see run_gui_placement_tests.sh) — reloading a file
@@ -345,6 +535,12 @@ STAGES = [
     (0.5, [("reuse_and_repeat", step_reuse_and_repeat)]),
     (1.0, [("user_textarea_preserved", step_user_textarea_preserved)]),
     (0.5, [("addon_reload", step_addon_reload)]),
+    (0.5, [("display_modes", step_display_modes)]),
+    (0.3, [("toggle_close", step_toggle_close)]),
+    (0.5, [("toggle_reopen", step_toggle_reopen)]),
+    (2.0, [("toggle_reopen_verified", step_toggle_reopen_verified)]),
+    (0.5, [("manual_close", step_manual_close)]),
+    (2.0, [("manual_reopen_verified", step_manual_reopen_verified)]),
     (0.5, [("save_for_reopen", step_save_for_reopen)]),
 ]
 

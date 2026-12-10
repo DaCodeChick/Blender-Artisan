@@ -27,7 +27,7 @@ timeout 120 "$BLENDER" --factory-startup \
 RUN_EXIT=$?
 
 echo "--- stderr scan (draw/operator exceptions) ---"
-if grep -nE "Traceback|Error: |Exception" "$LOG" | grep -v "gui-test\|INFO\|Warning: Cannot open" ; then
+if grep -nE "Traceback|Error: |Exception|Python script error" "$LOG" | grep -v "gui-test\|INFO\|Warning: Cannot open" ; then
     echo "!! exceptions found in Blender output"
     EXIT=1
 else
@@ -50,8 +50,8 @@ EOF
 COUNT=$(echo "$FAILURES" | head -1)
 
 echo
-if [ "$COUNT" != "0" ] || [ $RUN_EXIT -ne 0 ]; then
-    echo "GUI TESTS FAILED (blender exit=$RUN_EXIT, failed steps=$COUNT)"
+if [ "$COUNT" != "0" ] || [ $RUN_EXIT -ne 0 ] || [ "${EXIT:-0}" != "0" ]; then
+    echo "GUI TESTS FAILED (blender exit=$RUN_EXIT, failed steps=$COUNT, stderr_exit=${EXIT:-0})"
     echo "$FAILURES" | tail -n +2
     exit 1
 fi

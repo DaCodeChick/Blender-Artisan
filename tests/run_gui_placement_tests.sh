@@ -26,7 +26,7 @@ timeout 180 "$BLENDER" --factory-startup \
 RUN_EXIT=$?
 
 echo "--- stderr scan (draw/operator exceptions) ---"
-if grep -nE "Traceback|Error: |Exception" "$LOG" | grep -v "gui-place\|INFO\|Warning: Cannot open" ; then
+if grep -nE "Traceback|Error: |Exception|Python script error" "$LOG" | grep -v "gui-place\|INFO\|Warning: Cannot open" ; then
     echo "!! exceptions found in Blender output"
     EXIT=1
 else

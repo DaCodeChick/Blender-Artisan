@@ -11,6 +11,15 @@ import bpy
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty,
                        StringProperty)
 
+
+def _chat_display_mode_update(self, context):
+    """Re-render the open chat immediately when the display mode changes."""
+    try:
+        from . import chat
+        chat.mark_dirty()
+    except Exception:  # noqa: BLE001 — chat UI may not be set up yet
+        pass
+
 from ..llm.config import LLMConfig
 
 bl_idname = __name__.rsplit(".", 1)[-1]
@@ -83,6 +92,21 @@ class ArtisanPreferences(bpy.types.AddonPreferences):
         description="Height of the chat area for bottom placement, as a "
                     "percent of the viewport height (capped at 50% by "
                     "Blender's split constraints)")
+    chat_display_mode: EnumProperty(
+        name="Chat display mode", default="BALANCED",
+        update=_chat_display_mode_update,
+        description="Information density of the Artisan Chat timeline. "
+                    "Filters the structured event history at render time; "
+                    "nothing is lost — switching modes restores detail.",
+        items=[("CLEAN", "Clean",
+                "Conversation only: messages, errors, approvals, compact "
+                "activity indicator", 0),
+               ("BALANCED", "Balanced",
+                "Conversation + exposed reasoning + compact tool summaries "
+                "(name, status, duration)", 1),
+               ("DEBUG", "Debug",
+                "Everything: tool arguments, raw results, payloads, state "
+                "transitions, diagnostics, usage", 2)])
 
     def to_llm_config(self) -> LLMConfig:
         return LLMConfig(
@@ -149,6 +173,7 @@ def draw_config_ui(layout, prefs: "ArtisanPreferences") -> None:
 
     box = col.box()
     box.label(text="Chat Workspace")
+    box.prop(prefs, "chat_display_mode", text="Display")
     box.prop(prefs, "chat_placement", text="Placement")
     if prefs.chat_placement in ("LEFT", "RIGHT"):
         box.prop(prefs, "chat_width_pct", text="Width")

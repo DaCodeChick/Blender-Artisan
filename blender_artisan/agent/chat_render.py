@@ -8,8 +8,22 @@ Honesty rules encoded here:
 - Reasoning is shown only when timeline/live data actually carries it.
   When the endpoint exposed none for the whole conversation, the header
   says so explicitly instead of pretending.
-- Tool entries always show name, arguments, status, duration; verbose
-  mode adds the full structured payload.
+- Display modes filter the *structured* event history at render time —
+  nothing is deleted from the underlying entries, so switching modes
+  restores full information immediately.
+
+Display modes (``mode=`` argument):
+- CLEAN: user/assistant conversation, errors, approvals, compact header.
+- BALANCED (default): + exposed reasoning and compact tool summaries
+  (name, status, duration; one-line errors).
+- DEBUG: everything — arguments, raw structured results, payloads,
+  state transitions, diagnostics, usage.
+
+The requested event taxonomy maps onto the explicit kinds AgentSession
+already emits: user_message→user, assistant_message→assistant,
+reasoning→assistant's data.reasoning, tool_call/tool_result→tool,
+state_change→state, warning/error→error, approval→approval,
+diagnostic→log, plus finish.
 """
 
 from __future__ import annotations
@@ -18,6 +32,39 @@ import json
 from typing import List, Optional
 
 RULE_W = 64
+
+MODES = ("CLEAN", "BALANCED", "DEBUG")
+DEFAULT_MODE = "BALANCED"
+
+# structured event kind -> modes in which it is rendered
+ENTRY_MODES = {
+    "user": frozenset(MODES),
+    "assistant": frozenset(MODES),
+    "tool": frozenset({"BALANCED", "DEBUG"}),
+    "approval": frozenset(MODES),
+    "error": frozenset(MODES),
+    "finish": frozenset(MODES),
+    "state": frozenset({"DEBUG"}),
+    "log": frozenset({"DEBUG"}),
+}
+
+
+def normalize_mode(mode: Optional[str]) -> str:
+    if isinstance(mode, str) and mode.upper() in MODES:
+        return mode.upper()
+    return DEFAULT_MODE
+
+
+def entry_visible(kind: Optional[str], mode: str) -> bool:
+    """Whether a structured entry of ``kind`` renders in ``mode``.
+
+    Unknown kinds are treated as diagnostics (Debug only) so unexpected
+    event types can never leak raw data into Clean/Balanced.
+    """
+    modes = ENTRY_MODES.get(kind or "log")
+    if modes is None:
+        modes = ENTRY_MODES["log"]
+    return mode in modes
 
 
 def _rule(char: str = "─", width: int = RULE_W) -> str:
@@ -38,6 +85,7 @@ def _fmt_json(obj, indent: str = "   ", limit: int = 400) -> str:
 
 def render_chat(entries: List[dict],
                 *,
+                mode: str = DEFAULT_MODE,
                 model: str = "",
                 effort: str = "",
                 state: str = "idle",
@@ -56,23 +104,27 @@ def render_chat(entries: List[dict],
 
     entries: committed timeline items, each {"kind": ...} as emitted by
     AgentSession events (user/assistant/tool/approval/log/error/state).
+    mode: CLEAN | BALANCED | DEBUG (see ENTRY_MODES); filtering happens
+    here at render time only — entries themselves are never modified.
     live: in-flight buffer {"content": str, "reasoning": str} or None.
     """
+    mode = normalize_mode(mode)
     out: List[str] = []
     out.append(_rule("═"))
     out.append(" Artisan Chat")
     status_bits = [f"state: {state}"]
-    if elapsed_s is not None and state in ("requesting", "executing"):
-        status_bits.append(f"{elapsed_s:.0f}s")
     if model:
         status_bits.append(f"model: {model}")
-    if effort:
-        status_bits.append(f"effort: {effort}")
+    if mode != "CLEAN":
+        if elapsed_s is not None and state in ("requesting", "executing"):
+            status_bits.append(f"{elapsed_s:.0f}s")
+        if effort:
+            status_bits.append(f"effort: {effort}")
     out.append(" · ".join(status_bits))
     usage_bits = []
-    if iterations and max_iterations:
+    if mode != "CLEAN" and iterations and max_iterations:
         usage_bits.append(f"iter {iterations}/{max_iterations}")
-    if context_tokens_est is not None and context_window:
+    if mode != "CLEAN" and context_tokens_est is not None and context_window:
         usage_bits.append(f"ctx ≈{context_tokens_est}/{context_window} tok")
     if queued_count:
         usage_bits.append(f"queued: {queued_count}")
@@ -80,26 +132,30 @@ def render_chat(entries: List[dict],
         usage_bits.append(activity)
     if usage_bits:
         out.append(" · ".join(usage_bits))
-    if reasoning_available is False:
+    if mode != "CLEAN" and reasoning_available is False:
         out.append("reasoning: endpoint does not expose reasoning content")
     if restored_note:
         out.append(restored_note)
     out.append(_rule("═"))
 
     for entry in entries:
+        if not entry_visible(entry.get("kind"), mode):
+            continue
         out.append("")
-        _render_entry(out, entry, verbose=verbose)
+        _render_entry(out, entry, verbose=verbose, mode=mode)
 
     if live and (live.get("content") or live.get("reasoning")):
         out.append("")
-        out.append(_render_assistant(live.get("reasoning"),
+        reasoning = live.get("reasoning") if mode != "CLEAN" else None
+        out.append(_render_assistant(reasoning,
                                      live.get("content"),
                                      streaming=True, verbose=verbose))
 
     return "\n".join(out) + "\n"
 
 
-def _render_entry(out: List[str], entry: dict, verbose: bool) -> None:
+def _render_entry(out: List[str], entry: dict, verbose: bool,
+                  mode: str = DEFAULT_MODE) -> None:
     kind = entry.get("kind")
     text = entry.get("message", "")
     data = entry.get("data") or {}
@@ -109,12 +165,14 @@ def _render_entry(out: List[str], entry: dict, verbose: bool) -> None:
             out.append(f"│ {line}")
     elif kind == "assistant":
         out.append("◆ Assistant " + _rule("─", max(0, RULE_W - 12)))
-        out.append(_render_assistant(data.get("reasoning"),
+        reasoning = data.get("reasoning") if mode != "CLEAN" else None
+        out.append(_render_assistant(reasoning,
                                      data.get("text") or text,
                                      streaming=False, verbose=verbose,
-                                     usage=data.get("usage")))
+                                     usage=data.get("usage")
+                                     if mode == "DEBUG" else None))
     elif kind == "tool":
-        _render_tool(out, data, verbose=verbose)
+        _render_tool(out, data, verbose=verbose, mode=mode)
     elif kind == "approval":
         out.append("⚠ APPROVAL REQUIRED " + _rule("─", RULE_W - 20))
         out.append(f"  {text}")
@@ -132,14 +190,15 @@ def _render_entry(out: List[str], entry: dict, verbose: bool) -> None:
         out.append(f"  · {text}")
 
 
-def _render_tool(out: List[str], data: dict, verbose: bool = False) -> None:
+def _render_tool(out: List[str], data: dict, verbose: bool = False,
+                 mode: str = DEFAULT_MODE) -> None:
     name = data.get("operation") or data.get("tool") or "?"
     ok = data.get("ok")
     mark = "✓" if ok else "✗"
     dur = data.get("duration_s")
     dur_s = f" {dur}s" if dur is not None else ""
     out.append(f"⚙ {name}  {mark}{dur_s}")
-    if data.get("arguments"):
+    if mode == "DEBUG" and data.get("arguments"):
         args = {k: v for k, v in data["arguments"].items()
                 if k in ("operation", "parameters", "target", "kind",
                          "namespace", "query", "action", "label")}
@@ -147,11 +206,11 @@ def _render_tool(out: List[str], data: dict, verbose: bool = False) -> None:
     if not ok:
         err = data.get("error") or {}
         out.append(f"   error: {err.get('code', '?')}: {err.get('message', '')}")
-        if err.get("details"):
+        if mode == "DEBUG" and err.get("details"):
             out.append(_fmt_json(err["details"]))
-    elif data.get("summary"):
+    elif mode == "DEBUG" and data.get("summary"):
         out.append(f"   {data['summary']}")
-    if verbose and data.get("payload") is not None:
+    if mode == "DEBUG" and verbose and data.get("payload") is not None:
         out.append("   full payload:")
         out.append(_fmt_json(data["payload"], indent="     "))
 
