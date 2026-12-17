@@ -270,23 +270,27 @@ Builds a stylized, symmetrical head base (distinct cranium, jaw, chin, and
 open neck connection) through the same registry the agent uses: plan →
 loft → topology inspect → symmetrize → targeted chin refinement → a
 *failed* refinement that must not corrupt geometry → plan.check →
-checkpoint → diagnostic renders. Writes `head_base_report.json` and exits
-nonzero on any broken invariant. Numeric metrics verify geometry and
-topology only; visual quality is left to the saved renders and a human or
-vision reviewer — never claimed from metrics alone.
+checkpoint → diagnostic renders with measured mechanical visual checks
+(presence, framing against projected bounds, illumination, silhouette
+connectivity). Writes `head_base_report.json` and exits nonzero on any
+broken invariant. Numeric metrics verify geometry, topology, and those
+mechanical render properties only; likeness and artistic quality are left
+to the saved renders and a human or vision reviewer — never claimed from
+metrics alone.
 
 ## Testing
 
 Pure-python suite (no Blender needed):
 
 ```bash
-uv run pytest          # 209 tests: validation, registry, engine math
+uv run pytest          # 219 tests: validation, registry, engine math
                        # (deform/organic/metrics + selection, topology,
-                       # loft, mirror, transform), LLM parsing/recovery,
-                       # HTTP client, streaming (SSE framing, fragment-
-                       # ation, cancel), project state (incl. plan
-                       # persistence), agent session + conversational
-                       # follow-ups, chat renderer, construction plans
+                       # loft, mirror, transform, render-imaging),
+                       # LLM parsing/recovery, HTTP client, streaming
+                       # (SSE framing, fragment-ation, cancel), project
+                       # state (incl. plan persistence), agent session +
+                       # conversational follow-ups, chat renderer,
+                       # construction plans
 ```
 
 Blender integration suites (headless, real Blender):
@@ -294,6 +298,7 @@ Blender integration suites (headless, real Blender):
 ```bash
 ./tests/run_blender_tests.sh      # Milestone 1: 18 checks
 ./tests/run_construct_tests.sh    # Milestone 2: 23 checks
+./tests/run_render_visual_tests.sh  # render rig visual checks: 7
 ```
 
 Covers: catalog registration, deterministic organic mesh creation,
@@ -327,7 +332,7 @@ it. Screenshots land in a temp dir reported at the end of the run.
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 209 pure tests, all 18 + 23 headless Blender integration checks,
+- All 219 pure tests, all 18 + 23 + 7 headless Blender integration checks,
   all 16 GUI verification steps, and all 33 GUI chat-workspace steps (two
   processes, including project reopen) pass.
 - Milestone 2 construction operations verified against real bmesh geometry
@@ -336,10 +341,20 @@ it. Screenshots land in a temp dir reported at the end of the run.
   keep the surface manifold, region transforms touch only selected
   vertices, symmetrize raises measured symmetry to 1.0, and a failed
   refinement (empty selector) errors without altering the mesh.
-- The head-base demonstration (`tests/run_head_demo.sh`) passes all 9
-  geometry/topology invariants and all 4 plan acceptance criteria, and
-  saves diagnostic renders; the report states explicitly that visual
-  quality is not asserted from metrics.
+- The head-base demonstration (`tests/run_head_demo.sh`) passes all 12
+  invariants (9 geometry/topology + 3 per-view mechanical visual checks)
+  and all 4 plan acceptance criteria, and saves diagnostic renders; the
+  report states explicitly that likeness is not asserted from metrics.
+- Diagnostic render rig verified in Blender 5.3.1: the original defect
+  (sun with default rotation + no ambient fill) rendered vertical walls
+  pure black against the transparent film (measured dark-foreground
+  fraction 1.0 on the head base). The rig now uses a camera-relative
+  aimed key light plus uniform ambient fill, bounding-sphere framing with
+  distance-scaled clip planes, and the Standard view transform; every
+  render is measured afterwards (coverage, unlit area, silhouette
+  connectivity, border contact, projected-bounds alignment) and the head
+  base measures dark-foreground 0.0 with a single connected silhouette
+  in all three views.
 - Addon registers/unregisters cleanly inside Blender (panel, operators,
   scene properties, preferences).
 - UI logging is centralized in `bridge/ui_log.py`: thread-safe queue on

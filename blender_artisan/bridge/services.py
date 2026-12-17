@@ -7,6 +7,7 @@ handlers bundles these with the project state.
 from __future__ import annotations
 
 import base64
+import math
 import os
 import tempfile
 import time
@@ -15,11 +16,13 @@ from typing import List, Optional
 
 import bpy
 import bmesh
+from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
 
 from ..core.errors import ArtisanError, ExecutionError, PreconditionsError
 from ..core.project import ProjectState
 from ..core.registry import OperationRegistry
+from ..engine import imaging
 from ..engine import metrics as gm
 from ..engine import topology as gt
 
@@ -172,31 +175,42 @@ class RenderService:
 
     def render_views(self, target_name: str, views: List[str],
                      resolution: int = 512, wireframe: bool = False) -> dict:
+        """Diagnostic multi-view renders with a self-checking visual rig.
+
+        Lighting is camera-relative: a key sun placed behind/above/right of
+        the camera and aimed at the target, plus a uniform ambient world
+        fill, so no view leaves large unlit regions invisible against the
+        transparent film. Framing uses the object's world-space bounding
+        sphere (size- and orientation-agnostic) with clip planes scaled to
+        the camera distance. Every render is measured afterwards with
+        `engine.imaging` (coverage, unlit area, silhouette connectivity,
+        border contact) and cross-checked against the projected bounding
+        box; the measurements travel with the result as `visual`.
+
+        Materials are never touched: the rig renders whatever material the
+        object has (Blender's neutral default when none).
+        """
         self._ensure_dirs()
         scene = bpy.context.scene
         obj = bpy.data.objects.get(target_name)
         if obj is None or obj.type != "MESH":
             raise PreconditionsError(f"Cannot render: object {target_name!r} not a mesh")
 
-        # remember + isolate target for framing
         center = obj.matrix_world @ (sum((Vector(c) for c in obj.bound_box), Vector()) / 8.0)
-        max_dim = max(obj.dimensions) if max(obj.dimensions) > 0 else 1.0
-        dist = max_dim * 2.6
+        corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        radius = max((c - center).length for c in corners) or 1e-3
 
         cam, light = self._camera_rig(target=obj)
-        light.location = center + Vector((2.0, -2.0, 4.0)) * max_dim
-        # Aim the sun at the target. Without this the sun keeps its default
-        # rotation (straight down -Z), which leaves vertical walls unlit
-        # against the transparent film — the diagnostic renders then hide
-        # the very geometry they are meant to show.
-        light.rotation_euler = (
-            center - light.location).to_track_quat("-Z", "Y").to_euler()
+        half_fov = math.atan((cam.data.sensor_width * 0.5) / cam.data.lens)
+        dist = radius / math.sin(half_fov) * 1.15
 
         old_engine = scene.render.engine
         old_camera = scene.camera
         old_res = (scene.render.resolution_x, scene.render.resolution_y,
                    scene.render.resolution_percentage)
         oldfilepath = scene.render.filepath
+        old_transform = scene.view_settings.view_transform
+        old_world = scene.world
         scene.camera = cam
         outputs: List[dict] = []
         stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -207,13 +221,31 @@ class RenderService:
             scene.render.resolution_percentage = 100
             scene.render.image_settings.file_format = "PNG"
             scene.render.film_transparent = True
+            # predictable, neutral luminance for diagnostics
+            scene.view_settings.view_transform = "Standard"
+            # uniform ambient fill so unlit faces stay dim, never black
+            world = bpy.data.worlds.get("ArtisanDiagnosticWorld")
+            if world is None:
+                world = bpy.data.worlds.new("ArtisanDiagnosticWorld")
+            world.use_nodes = True
+            nodes = world.node_tree.nodes
+            bg = nodes.get("Background")
+            out = nodes.get("World Output")
+            if bg is None:
+                bg = nodes.new("ShaderNodeBackground")
+            if out is None:
+                out = nodes.new("ShaderNodeOutputWorld")
+            world.node_tree.links.new(bg.outputs["Background"],
+                                      out.inputs["Surface"])
+            bg.inputs[0].default_value = (1.0, 1.0, 1.0, 1.0)
+            bg.inputs[1].default_value = 0.35
+            scene.world = world
 
             for view in views:
                 if view not in VIEW_DIRECTIONS:
                     raise PreconditionsError(
                         f"Unknown view {view!r}", allowed=sorted(VIEW_DIRECTIONS))
                 az, el = VIEW_DIRECTIONS[view]
-                import math
                 azr, elr = math.radians(az), math.radians(el)
                 offset = Vector((
                     math.cos(elr) * math.sin(azr),
@@ -221,23 +253,83 @@ class RenderService:
                     math.sin(elr),
                 )) * dist
                 cam.location = center + offset
-                direction = center - cam.location
-                cam.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+                cam.rotation_euler = (
+                    center - cam.location).to_track_quat("-Z", "Y").to_euler()
+                cam.data.clip_start = max(dist / 100.0, 0.01)
+                cam.data.clip_end = dist * 10.0
+
+                # camera-relative key light: behind/above/right of camera,
+                # aimed at the target, so every view shows a lit side
+                rot = cam.rotation_euler.to_matrix()
+                back = rot @ Vector((0.0, 0.0, 1.0))
+                up = rot @ Vector((0.0, 1.0, 0.0))
+                right = rot @ Vector((1.0, 0.0, 0.0))
+                key = (back * 0.7 + up * 0.55 + right * 0.3).normalized()
+                light.location = center + key * dist * 0.9
+                light.rotation_euler = (
+                    center - light.location).to_track_quat("-Z", "Y").to_euler()
+                light.data.energy = 3.0
 
                 path = os.path.join(self.renders_dir, f"{stamp}_{target_name}_{view}.png")
                 scene.render.filepath = path
                 with bpy.context.temp_override(scene=scene):
                     bpy.ops.render.render(write_still=True)
-                outputs.append({"view": view, "path": path})
+                bpy.context.view_layer.update()
+                visual = self._analyze_render(path, scene, cam, corners, resolution)
+                outputs.append({"view": view, "path": path, "visual": visual})
         finally:
             scene.render.engine = old_engine
             scene.camera = old_camera
             (scene.render.resolution_x, scene.render.resolution_y,
              scene.render.resolution_percentage) = old_res
             scene.render.filepath = oldfilepath
+            scene.view_settings.view_transform = old_transform
+            scene.world = old_world
 
+        visual_ok = all(o["visual"]["ok"] for o in outputs)
         return {"target": target_name, "renders": outputs,
-                "engine": scene.render.engine, "wireframe": wireframe}
+                "engine": scene.render.engine, "wireframe": wireframe,
+                "visual_ok": visual_ok,
+                "framing": {"radius": round(radius, 4),
+                            "distance": round(dist, 4)}}
+
+    @staticmethod
+    def _analyze_render(path: str, scene, cam, corners,
+                        resolution: int) -> dict:
+        """Measure a written render and cross-check it against the
+        projected object bounds. Returns mechanical checks only — presence,
+        framing, alignment, illumination, connectivity. Never claims
+        likeness or artistic quality."""
+        if not os.path.exists(path):
+            raise PreconditionsError(f"render was not written: {path}")
+        img = bpy.data.images.load(path)
+        try:
+            w, h = img.size
+            px = list(img.pixels)
+        finally:
+            bpy.data.images.remove(img)
+        m = imaging.analyze(px, w, h)
+        xs, ys = [], []
+        for c in corners:
+            co = world_to_camera_view(scene, cam, c)
+            xs.append(co.x)
+            ys.append(co.y)
+        exp = [min(xs), min(ys), max(xs), max(ys)]
+        bb = m["foreground_bbox"]
+        checks = {
+            "present": 0.02 <= m["foreground_fraction"] <= 0.85,
+            "framed": all(0.02 <= v <= 0.98 for v in exp),
+            "aligned": imaging.bbox_within(
+                bb, [exp[0] * w, exp[1] * h, exp[2] * w, exp[3] * h],
+                tolerance=max(4.0, 0.02 * min(w, h))),
+            "lit": m["dark_foreground_fraction"] <= 0.15,
+            "connected": m["components"] == 1,
+            "not_border": not m["touches_border"],
+        }
+        m["expected_bbox_norm"] = [round(v, 4) for v in exp]
+        m["checks"] = checks
+        m["ok"] = all(checks.values())
+        return m
 
     @staticmethod
     def _pick_engine(scene) -> str:

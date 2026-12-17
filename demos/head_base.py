@@ -25,13 +25,16 @@ parallel code path:
     7. plan.check    — measure the result and evaluate every acceptance
                        criterion against the measurements.
     8. checkpoint.save — record the accepted progress.
-    9. render.views  — save diagnostic renders for human/vision review.
+    9. render.views  — save diagnostic renders and assert *mechanical*
+                       visual checks per view (present in frame, framed by
+                       projected bounds, lit, single connected silhouette).
 
 Honesty contract: the numeric report verifies *geometry and topology*
-(designer-specified dimensions, symmetry, manifoldness, component count).
-It does **not** and cannot verify that the head "looks good" — that
-judgment is left to the saved renders and a human or vision reviewer. No
-visual-success claim is made from metrics alone.
+(designer-specified dimensions, symmetry, manifoldness, component count)
+plus those mechanical render properties. It does **not** and cannot verify
+that the head "looks good" — likeness and artistic quality are left to the
+saved renders and a human or vision reviewer. No visual-success claim is
+made from metrics alone.
 
 Exit code is nonzero if any invariant fails, so this doubles as a
 reproducible acceptance test.
@@ -266,7 +269,9 @@ def run():
     else:
         failures.append("checkpoint.save")
 
-    # 9. diagnostic renders (for human/vision review — not a metric)
+    # 9. diagnostic renders with measured mechanical visual checks.
+    #    The checks assert presence/framing/illumination/connectivity only;
+    #    likeness and artistic quality are still left to human/vision review.
     try:
         r = reg.execute(ctx, "render.views", {
             "object": "HeadBase",
@@ -277,14 +282,28 @@ def run():
              if r.ok else None)
         if r.ok:
             report["renders"] = [x["path"] for x in r.data["renders"]]
+            report["visual_checks"] = {
+                x["view"]: x["visual"] for x in r.data["renders"]}
+            for entry in r.data["renders"]:
+                v = entry["visual"]
+                invariant(
+                    f"{entry['view']} view passes mechanical visual checks "
+                    f"(present/framed/aligned/lit/connected/not-border)",
+                    v["ok"], checks=v["checks"],
+                    coverage=v["foreground_fraction"],
+                    dark_foreground=v["dark_foreground_fraction"],
+                    components=v["components"])
     except Exception as exc:  # renders are best-effort in headless contexts
         step("render.views", False, error=f"{type(exc).__name__}: {exc}")
 
     # Honesty contract: state explicitly what was and was not verified.
     report["visual_claim"] = (
-        "Numeric report verifies geometry and topology only (dimensions, "
-        "symmetry, manifoldness, connectivity, checkpoint). Visual quality "
-        "is NOT asserted from these metrics; review the saved renders.")
+        "Numeric report verifies geometry and topology (dimensions, "
+        "symmetry, manifoldness, connectivity, checkpoint); the render "
+        "checks verify mechanical properties only (object present in "
+        "frame, framed by projected bounds, lit, single connected "
+        "silhouette). Anatomical likeness and artistic quality are NOT "
+        "asserted from any metric; review the saved renders.")
 
     ok = not failures and all(i["held"] for i in report["invariants"])
     report["ok"] = ok
