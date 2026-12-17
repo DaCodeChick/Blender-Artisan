@@ -213,16 +213,19 @@ If the configured model has no vision capability, renders are still written
 to disk but the harness explicitly tells the model they were *not* sent —
 visual evaluation is never faked; geometric metrics are used instead.
 
-## Current operation catalog (Milestones 1 + 2)
+## Current operation catalog (Milestones 1 + 2 + 3)
 
 | Namespace | Operations |
 |---|---|
 | scene | `list_objects` |
 | mesh | `primitive_add`, `create_organic`, `measure`, `inspect`, `symmetry`, `voxel_remesh`, `shade_smooth`, `duplicate`, `delete`, **`loft`**, **`extrude_faces`**, **`inset_faces`**, **`bridge_loops`**, **`subdivide_edges`**, **`transform_region`**, **`symmetrize`**, **`topology`** |
 | sculpt | `local_deform` (inflate/move/shrink w/ falloff + displacement cap), `smooth_region` (localized Laplacian), `blend_masses` (voxel merge + relax) |
-| render | `views` (front/side/rear/left/top/three_quarter diagnostic renders) |
+| render | `views` (diagnostic renders; orthographic mode, wireframe-over-solid, landmark/symmetry-plane/component-boundary overlays, reference-silhouette overlay, scene isolation) |
 | checkpoint | `save`, `list`, `restore` |
-| plan | **`set`**, **`get`**, **`check`** (construction plans: components, stages, measurable acceptance criteria) |
+| plan | **`set`**, **`get`**, **`check`** (construction plans: components, stages, measurable acceptance criteria; references, required views, silhouette tolerances, landmark targets, mandatory/preference/informational severities) |
+| **reference** | **`set`**, **`get`**, **`remove`**, **`calibrate`** (managed project-local image copies, orthographic calibration, cross-view consistency) |
+| **landmark** | **`set`**, **`list`**, **`check`** (user/measured/inferred provenance, tolerance/priority, distance/alignment/symmetry constraints, geometry verification) |
+| **silhouette** | **`extract`**, **`project`**, **`compare`** (alpha or explicit-background masks, calibration-exact orthographic projection, IoU / boundary distance / per-region breakdown / diff images) |
 
 All geometry operations are backed by real algorithms (falloff-weighted
 displacement fields, seeded organic shape fields, voxel remeshing, measured
@@ -260,6 +263,48 @@ the deterministic expectation before accepting it.
   copy and the mesh is only replaced after every step succeeds, so a failed
   refinement cannot corrupt accepted geometry (verified byte-identical).
 
+### Milestone 3: reference-driven modeling
+
+- **Reference management** (`reference.*`): images are registered against a
+  target with a role (front/left/right/rear/top/bottom/three_quarter/custom),
+  projection, calibration, and provenance. Images outside the project
+  directory are copied into `<project>/**references/**` and *owned* by the
+  project (removed with it); missing source files produce actionable errors.
+  No image binaries are stored in `project.json`.
+- **Calibration** (`engine/coords.py`, pure python): orthographic calibration
+  `{projection, u_axis, d_axis, origin_world, origin_px, world_per_pixel}`
+  with aspect-preserving pixel↔world conversion, known-dimension scale
+  solving, two-point solves, perspective refusal (a perspective view is never
+  silently treated as orthographic), and pairwise cross-view consistency
+  checks that flag mis-scaled siblings instead of absorbing the conflict.
+- **Landmarks and constraints** (`landmark.*`, `engine/landmarks.py`):
+  2D/3D landmarks with strictly separated `user` / `measured` /
+  `inferred` provenance, confidence, visibility/occlusion, tolerance and
+  priority; distance / alignment / symmetry constraints with mandatory,
+  preference, and informational severities. `landmark.check` verifies user
+  landmarks against real geometry (a landmark farther than its tolerance
+  from any vertex is *violated*, never assumed correct) and marks
+  constraints on stale landmarks `unmeasured` rather than passing them.
+- **Silhouettes** (`silhouette.*`, `engine/silhouette.py`): masks from real
+  alpha or an explicit background color (dark-is-background is never
+  inferred); calibration-exact orthographic projection of meshes with
+  ear-clipped polygon triangulation (fan triangulation painted over
+  concavities — observed and fixed); IoU, boundary distance (multi-source
+  BFS), per-region breakdown, missing/excessive mass, and diff images
+  (gray = match, red = missing, blue = excess). A silhouette match is
+  reported as necessary-but-not-sufficient evidence of 3D correctness.
+- **Wireframe-over-solid diagnostics**: `render.views` gained
+  `orthographic`, `wireframe` (real evaluated topology via a WIREFRAME
+  modifier duplicate — never fabricated lines), `show_landmarks`,
+  `show_symmetry_plane`, `show_component_boundaries`, and
+  `overlay_reference`; overlays are temporary objects removed afterwards
+  and scene settings are restored. `isolate=True` hides non-target objects
+  for the capture (stray scene objects otherwise contaminate silhouettes —
+  observed with a startup file's default cube and fixed).
+- **Plans** (`core/plan.py`): criteria gained severities and reference/view/
+  landmark bindings; one-sided semantics (IoU targets are floors, landmark
+  gaps are ceilings); unmeasured mandatory criteria never pass.
+
 ### Reproducible demonstration
 
 ```bash
@@ -278,19 +323,47 @@ mechanical render properties only; likeness and artistic quality are left
 to the saved renders and a human or vision reviewer — never claimed from
 metrics alone.
 
+```bash
+./tests/run_reference_demo.sh [blender] [output-dir]
+```
+
+Milestone 3 demonstration on a deliberately asymmetric target (an L-prism
+block, distinct from the head base): known orthographic references rendered
+with exact calibration, one deliberately mis-scaled reference whose conflict
+must be detected, user + measured landmarks with mandatory constraints, an
+intentionally imperfect start mesh, a bounded correction loop (extrude the
+post top by the measured deficit) with **measured** silhouette improvement
+(IoU 0.835 → 0.976), a constraint-violating correction that is detected and
+rolled back from a checkpoint, topology constraints preserved, wireframe-
+over-solid and silhouette-diff images, and a machine-readable report
+separating geometric correctness, projection correctness, visual similarity,
+and likeness (likeness never claimed). Exits nonzero if any invariant fails.
+
+```bash
+./tests/run_live_smoke.sh [report-json]
+```
+
+Explicitly-invoked live inference smoke test (kept out of every normal
+suite): probes HTTPS then HTTP on localhost:8000, discovers model ids from
+`/v1/models` (never hardcoded), streams one completion through the
+production client with time-to-first-token instrumentation, and runs one
+small agent interaction (one `discover` call + final reply). When the server
+is unavailable it reports SKIPPED and exits 0.
+
 ## Testing
 
 Pure-python suite (no Blender needed):
 
 ```bash
-uv run pytest          # 219 tests: validation, registry, engine math
+uv run pytest          # 274 tests: validation, registry, engine math
                        # (deform/organic/metrics + selection, topology,
-                       # loft, mirror, transform, render-imaging),
+                       # loft, mirror, transform, render-imaging, coords,
+                       # landmarks, references, silhouette projection),
                        # LLM parsing/recovery, HTTP client, streaming
                        # (SSE framing, fragment-ation, cancel), project
-                       # state (incl. plan persistence), agent session +
-                       # conversational follow-ups, chat renderer,
-                       # construction plans
+                       # state (incl. plan + reference persistence), agent
+                       # session + conversational follow-ups, chat renderer,
+                       # construction plans (incl. M3 criteria)
 ```
 
 Blender integration suites (headless, real Blender):
@@ -299,6 +372,7 @@ Blender integration suites (headless, real Blender):
 ./tests/run_blender_tests.sh      # Milestone 1: 18 checks
 ./tests/run_construct_tests.sh    # Milestone 2: 23 checks
 ./tests/run_render_visual_tests.sh  # render rig visual checks: 7
+./tests/run_reference_tests.sh    # Milestone 3: 11 checks
 ```
 
 Covers: catalog registration, deterministic organic mesh creation,
@@ -332,9 +406,9 @@ it. Screenshots land in a temp dir reported at the end of the run.
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 219 pure tests, all 18 + 23 + 7 headless Blender integration checks,
-  all 16 GUI verification steps, and all 33 GUI chat-workspace steps (two
-  processes, including project reopen) pass.
+- All 274 pure tests, all 18 + 23 + 7 + 11 headless Blender integration
+  checks, all 16 GUI verification steps, and all 33 GUI chat-workspace
+  steps (two processes, including project reopen) pass.
 - Milestone 2 construction operations verified against real bmesh geometry
   in Blender 5.3.1: lofted caps produce closed manifolds (Euler 2), open
   lofts report their rim boundary edges, extrude/inset/bridge/subdivide
@@ -345,6 +419,20 @@ it. Screenshots land in a temp dir reported at the end of the run.
   invariants (9 geometry/topology + 3 per-view mechanical visual checks)
   and all 4 plan acceptance criteria, and saves diagnostic renders; the
   report states explicitly that likeness is not asserted from metrics.
+- The reference demonstration (`tests/run_reference_demo.sh`) passes all 8
+  invariants on the asymmetric L-prism target: mis-scaled-reference conflict
+  detection, initial measured discrepancy, one bounded correction with
+  measured improvement (silhouette IoU 0.835 → 0.976 against a known
+  orthographic reference), topology preserved (closed manifold, single
+  component), constraint-violating correction detected and rolled back,
+  and wireframe-over-solid renders passing mechanical visual checks.
+- The live inference smoke (`tests/run_live_smoke.sh`, explicitly invoked)
+  passed against the local oMLX endpoint: HTTPS probed first (SSL error →
+  HTTP used), both served models discovered from `/v1/models`, the
+  advertised `llm`-typed model chosen for a text-only smoke, streaming
+  time-to-first-token measured at 10.08 s, and one agent interaction reached
+  `DONE` after a single `discover` tool call. With no server running it
+  reports SKIPPED and exits 0.
 - Diagnostic render rig verified in Blender 5.3.1: the original defect
   (sun with default rotation + no ambient fill) rendered vertical walls
   pure black against the transparent film (measured dark-foreground
@@ -399,15 +487,22 @@ reconnect the existing chat without duplication.
 ### Known limitations
 
 - Live GUI session against a real inference server has not been exercised
-  in CI here (needs a running endpoint); streaming and completion are
-  covered against a local scripted OpenAI-compatible SSE server, which
-  proves wire-format compatibility but *not* real-model compatibility.
-  The configuration UI and chat workspace are verified in a real Blender
-  GUI window with an isolated profile (run_gui_tests.sh).
-- No reference-image system yet: entity/reference tracking fields exist in
-  project state, but image ingestion is not implemented.
-- Wireframe/clay render modes, silhouette comparison, and landmark metrics
-  are not yet implemented; current renders are shaded solid views.
+  in CI here; the live smoke runs headless (no GUI). Streaming and
+  completion are covered against a local scripted OpenAI-compatible SSE
+  server (wire-format compatibility), and the headless live smoke proves
+  real-model compatibility for chat + one agent turn. The configuration UI
+  and chat workspace are verified in a real Blender GUI window with an
+  isolated profile (run_gui_tests.sh).
+- Reference images are managed, calibrated, and compared, but there is no
+  AI image generation/enhancement and no semantic feature recognition:
+  references are ingested as provided and compared mechanically.
+- Silhouette and landmark metrics verify geometry and projection only.
+  Visual similarity (IoU, boundary distance) is reported as a measurement;
+  artistic likeness remains a human/vision judgment and is never claimed
+  from metrics.
+- Orthographic calibration assumes the reference artwork is orthographic;
+  perspective artwork is refused for calibration rather than silently
+  approximated, and uncertain perspective cases report an uncertainty band.
 - The head-base demonstration verifies geometry and topology, not likeness:
   the lofted profile stack is a stylized blockout, and "looks like a head"
   remains a human/vision judgment (the demo says so in its report).
@@ -417,12 +512,12 @@ reconnect the existing chat without duplication.
 
 ## Next milestone (proposed)
 
-1. Reference-image management: ingest images, entity/reference associations,
-   multi-view bookkeeping; feed references into vision evaluations.
-2. Richer sculpt vocabulary: crease/carve with controlled falloff,
+1. Richer sculpt vocabulary: crease/carve with controlled falloff,
    proportional landmark protection, mirrored deformation.
-3. Silhouette + landmark comparison against references; objective
-   evaluation deltas driving the correction loop.
-4. Hard-surface construction set: parametric extrusion/inset/boolean
+2. Hard-surface construction set: parametric extrusion/inset/boolean
    workflows built on the Milestone-2 region-editing operations.
-4. Hard-surface ops: parametric extrusion/inset/boolean construction set.
+3. Correction-loop automation: discrepancy → region → registry op →
+   expected effect → bounded correction → re-evaluate → accept/reject/
+   rollback, driven by plan criteria rather than hand-written demos.
+4. Vision-assisted reference evaluation against real (non-orthographic)
+   artwork, with explicit uncertainty reporting.

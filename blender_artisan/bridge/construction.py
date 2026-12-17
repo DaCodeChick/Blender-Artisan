@@ -446,6 +446,20 @@ def _register_plan_ops(reg: OperationRegistry) -> None:
                                       description="Absolute tolerance."),
                             ParamSpec(name="description", type="string",
                                       default=""),
+                            ParamSpec(name="severity", type="enum",
+                                      enum=["mandatory", "preference",
+                                            "informational"],
+                                      default="mandatory",
+                                      description="Only mandatory criteria "
+                                                  "gate acceptance."),
+                            ParamSpec(name="view", type="string",
+                                      default="",
+                                      description="View role for "
+                                                  "silhouette_iou."),
+                            ParamSpec(name="landmark", type="string",
+                                      default="",
+                                      description="Landmark name for "
+                                                  "landmark_gap."),
                         )),
         min_items=0, max_items=32,
         description="Measurable acceptance criteria checked against "
@@ -491,6 +505,42 @@ def _register_plan_ops(reg: OperationRegistry) -> None:
                                                                 "requirement."),
                                           ParamSpec(name="notes", type="string",
                                                     default=""),
+                                          ParamSpec(name="references",
+                                                    type="array",
+                                                    items=ParamSpec(
+                                                        name="r",
+                                                        type="string"),
+                                                    description="Reference "
+                                                                "image ids "
+                                                                "constraining "
+                                                                "this "
+                                                                "component."),
+                                          ParamSpec(name="required_views",
+                                                    type="array",
+                                                    items=ParamSpec(
+                                                        name="v",
+                                                        type="string"),
+                                                    description="View roles "
+                                                                "this "
+                                                                "component "
+                                                                "must be "
+                                                                "verifiable "
+                                                                "from."),
+                                          ParamSpec(name="silhouette_tolerance",
+                                                    type="number",
+                                                    min=0.0, max=1.0,
+                                                    description="Silhouette "
+                                                                "IoU floor "
+                                                                "(0=unset)."),
+                                          ParamSpec(name="landmark_targets",
+                                                    type="array",
+                                                    items=ParamSpec(
+                                                        name="l",
+                                                        type="string"),
+                                                    description="Landmarks "
+                                                                "this "
+                                                                "component "
+                                                                "owns."),
                                       )),
                       min_items=0, max_items=32,
                       description="Named components of the intended shape."),
@@ -511,6 +561,11 @@ def _register_plan_ops(reg: OperationRegistry) -> None:
                                               min_items=0, max_items=32),
                                           ParamSpec(name="note", type="string",
                                                     default=""),
+                                          ParamSpec(name="component",
+                                                    type="string",
+                                                    description="Component "
+                                                                "this stage "
+                                                                "builds."),
                                       )),
                       min_items=0, max_items=32,
                       description="Ordered construction stages."),
@@ -547,6 +602,13 @@ def _register_plan_ops(reg: OperationRegistry) -> None:
             ParamSpec(name="symmetry_tolerance", type="number", min=1e-5,
                       max=1.0, default=0.01,
                       description="Symmetry match quantization."),
+            ParamSpec(name="silhouettes", type="object",
+                      description="Optional measured silhouette IoU per "
+                                  "view role, e.g. {\"front\": 0.93}. "
+                                  "Omitted views stay unmeasured."),
+            ParamSpec(name="landmark_gaps", type="object",
+                      description="Optional measured landmark gaps per "
+                                  "landmark name, e.g. {\"top\": 0.02}."),
         ]),
         tags=["plan", "construction", "evaluate", "criteria", "measure",
               "acceptance"],
@@ -885,7 +947,10 @@ def _build_plan(p: dict) -> ConstructionPlan:
         criteria.append(AcceptanceCriterion(
             metric=cr["metric"], target=target,
             tolerance=float(cr.get("tolerance") or 0.0),
-            description=cr.get("description", "")))
+            description=cr.get("description", ""),
+            severity=cr.get("severity", "mandatory"),
+            view=cr.get("view", ""),
+            landmark=cr.get("landmark", "")))
     plan = ConstructionPlan(
         title=p["title"],
         components=[PlanComponent.from_dict(c)
@@ -941,6 +1006,10 @@ def _op_plan_check(ctx: BlenderContext, p: dict) -> dict:
         "vertices": topo["vertices"],
         "faces": topo["faces"],
     }
+    if p.get("silhouettes"):
+        measurements["silhouettes"] = dict(p["silhouettes"])
+    if p.get("landmark_gaps"):
+        measurements["landmark_gaps"] = dict(p["landmark_gaps"])
     plan = ConstructionPlan.from_dict(ctx.project.plan)
     report = plan.evaluate(measurements)
     entry = ctx.project.record_evaluation(

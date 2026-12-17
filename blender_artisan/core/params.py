@@ -55,8 +55,9 @@ class ParamSpec:
             self.enum = list(self.enum)
         if self.type == "array" and self.items is None:
             raise ValueError(f"array param {self.name!r} requires items spec")
-        if self.type == "object" and not self.properties:
-            raise ValueError(f"object param {self.name!r} requires properties")
+        # object params with no declared properties are free-form maps
+        # (e.g. calibration dicts, {name: position} overrides); the handler
+        # validates their contents semantically.
         if self.required and self.default is not None:
             raise ValueError(f"required param {self.name!r} cannot have a default")
         if self.type == "enum" and self.default is not None and self.default not in self.enum:
@@ -111,8 +112,11 @@ class ParamGroup:
                 out[s.name] = s.default
             elif s.type == "array":
                 out[s.name] = []
-            elif s.type == "object":
-                out[s.name] = {k: v.default for k, v in s.properties.items() if v.default is not None}
+            elif s.type == "object" and s.properties:
+                out[s.name] = {k: v.default for k, v in s.properties.items()
+                               if v.default is not None}
+            # free-form objects (no declared properties) get no default:
+            # an empty dict would masquerade as a present value
         return {k: v for k, v in out.items() if v is not None}
 
     def validate(self, params: Dict[str, Any], path: str = "") -> None:
@@ -192,6 +196,8 @@ def _validate_value(value: Any, spec: ParamSpec, path: str, errors: List[dict]) 
         if not isinstance(value, dict):
             errors.append({"path": path, "error": f"expected object, got {_typename(value)}"})
             return
+        if not spec.properties:
+            return  # free-form map: contents validated by the handler
         sub_specs = {s.name: s for s in spec.properties.values()}
         for key in value:
             if key not in sub_specs:

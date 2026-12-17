@@ -10,6 +10,7 @@ recoverable.
 from __future__ import annotations
 
 import math
+import os
 from typing import Any
 
 import bpy
@@ -119,6 +120,9 @@ def register_all() -> None:
     # module top) because construction.py reuses this module's helpers.
     from .construction import register_construction_ops
     register_construction_ops(registry)
+    # Milestone 3: references, calibration, landmarks, silhouettes.
+    from .reference_ops import register_reference_ops
+    register_reference_ops(registry)
     global REGISTRY
     REGISTRY = registry
 
@@ -404,6 +408,35 @@ def _register_render_ops(reg: OperationRegistry) -> None:
                       description="View subset."),
             ParamSpec(name="resolution", type="integer", min=128, max=2048, default=512,
                       description="Square render resolution in pixels."),
+            ParamSpec(name="wireframe", type="boolean", default=False,
+                      description="Overlay the mesh's real edge topology as "
+                                  "thin tubes over the solid shading."),
+            ParamSpec(name="orthographic", type="boolean", default=False,
+                      description="Use an orthographic camera (comparison "
+                                  "views keep identical framing)."),
+            ParamSpec(name="show_landmarks", type="boolean", default=False,
+                      description="Mark project landmarks with small green "
+                                  "spheres."),
+            ParamSpec(name="show_symmetry_plane", type="boolean", default=False,
+                      description="Translucent plane at the object's X "
+                                  "symmetry plane."),
+            ParamSpec(name="show_component_boundaries", type="boolean", default=False,
+                      description="Highlight edges with face-link count != 2 "
+                                  "(boundary/non-manifold) as red tubes."),
+            ParamSpec(name="overlay_reference", type="string", default="",
+                      description="Reference id whose silhouette boundary is "
+                                  "drawn over the render (separate overlay "
+                                  "file)."),
+            ParamSpec(name="overlay_background", type="array",
+                      items=ParamSpec(name="c", type="number", min=0, max=1),
+                      min_items=3, max_items=3,
+                      description="Background color when the reference has "
+                                  "no alpha channel (explicit, never "
+                                  "inferred)."),
+            ParamSpec(name="isolate", type="boolean", default=False,
+                      description="Hide every non-target object from the "
+                                  "render (restored afterwards); required "
+                                  "for reference-quality captures."),
         ]),
         tags=["render", "diagnostic", "view", "evaluate", "clay"],
         handler=_op_render_views,
@@ -628,6 +661,34 @@ def _op_delete(ctx: BlenderContext, p: dict) -> dict:
 
 
 def _op_render_views(ctx: BlenderContext, p: dict) -> dict:
-    result = ctx.render.render_views(p["object"], list(p["views"]),
-                                     resolution=p["resolution"])
+    from . import reference_ops
+    overlay_mask_path = None
+    overlay_error = None
+    if p.get("overlay_reference"):
+        try:
+            spec, mask, mw, mh, _method = reference_ops._ref_mask(
+                ctx, p["overlay_reference"],
+                p.get("overlay_background"), 0.5)
+            os.makedirs(os.path.join(ctx.project_dir, "references",
+                                     "masks"), exist_ok=True)
+            overlay_mask_path = os.path.join(
+                ctx.project_dir, "references", "masks",
+                f"{spec.id}_overlaymask.png")
+            reference_ops._save_mask(overlay_mask_path, mw, mh, mask)
+        except Exception as exc:
+            overlay_error = f"{type(exc).__name__}: {exc}"
+    result = ctx.render.render_views(
+        p["object"], list(p["views"]), resolution=p["resolution"],
+        wireframe=bool(p.get("wireframe", False)),
+        orthographic=bool(p.get("orthographic", False)),
+        show_landmarks=bool(p.get("show_landmarks", False)),
+        show_symmetry_plane=bool(p.get("show_symmetry_plane", False)),
+        show_component_boundaries=bool(
+            p.get("show_component_boundaries", False)),
+        overlay_mask_path=overlay_mask_path,
+        landmarks=[lm["world"] for lm in ctx.project.landmarks
+                   if lm.get("world")],
+        isolate=bool(p.get("isolate", False)))
+    if overlay_error:
+        result["overlay_error"] = overlay_error
     return result

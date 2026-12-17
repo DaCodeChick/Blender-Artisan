@@ -12,7 +12,7 @@ import os
 import tempfile
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import bpy
 import bmesh
@@ -36,6 +36,12 @@ VIEW_DIRECTIONS = {
     "rear": (180.0, 5.0),
     "top": (0.0, 88.0),
     "three_quarter": (45.0, 25.0),
+    # axis-aligned orthographic views (elevation 0/90): used for reference
+    # images whose calibration must match the default view axes exactly
+    "ortho_front": (0.0, 0.0),
+    "ortho_left": (-90.0, 0.0),
+    "ortho_side": (90.0, 0.0),
+    "ortho_top": (0.0, 90.0),
 }
 
 
@@ -174,7 +180,15 @@ class RenderService:
         return cam, light
 
     def render_views(self, target_name: str, views: List[str],
-                     resolution: int = 512, wireframe: bool = False) -> dict:
+                     resolution: int = 512, wireframe: bool = False,
+                     orthographic: bool = False,
+                     show_landmarks: bool = False,
+                     show_symmetry_plane: bool = False,
+                     show_component_boundaries: bool = False,
+                     overlay_mask_path: Optional[str] = None,
+                     overlay_color: Optional[Tuple[float, float, float]] = None,
+                     landmarks: Optional[List[List[float]]] = None,
+                     isolate: bool = False) -> dict:
         """Diagnostic multi-view renders with a self-checking visual rig.
 
         Lighting is camera-relative: a key sun placed behind/above/right of
@@ -189,6 +203,12 @@ class RenderService:
 
         Materials are never touched: the rig renders whatever material the
         object has (Blender's neutral default when none).
+
+        With `isolate=True`, every object other than the target is hidden
+        from the render for the duration of the call (restored afterwards).
+        Reference-quality captures and diagnostic overlays must use this:
+        stray scene objects (e.g. a startup file's default cube) would
+        otherwise contaminate silhouettes and visual checks.
         """
         self._ensure_dirs()
         scene = bpy.context.scene
@@ -211,10 +231,31 @@ class RenderService:
         oldfilepath = scene.render.filepath
         old_transform = scene.view_settings.view_transform
         old_world = scene.world
+        old_cam_type = cam.data.type
+        old_ortho_scale = cam.data.ortho_scale
         scene.camera = cam
+        if orthographic:
+            cam.data.type = "ORTHO"
+            cam.data.ortho_scale = 2.0 * radius * 1.15
         outputs: List[dict] = []
+        temp_objs: List = []
+        temp_mats: List = []
+        hidden_objs: List = []
+        if isolate:
+            for ob in scene.objects:
+                if ob is obj:
+                    continue
+                if not ob.hide_render:
+                    ob.hide_render = True
+                    hidden_objs.append(ob)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         try:
+            temp_objs, temp_mats = self._add_diagnostic_overlays(
+                obj, radius, wireframe=wireframe,
+                show_landmarks=show_landmarks,
+                show_symmetry_plane=show_symmetry_plane,
+                show_component_boundaries=show_component_boundaries,
+                landmarks=landmarks or [], temp_mats=temp_mats)
             scene.render.engine = self._pick_engine(scene)
             scene.render.resolution_x = resolution
             scene.render.resolution_y = resolution
@@ -276,8 +317,30 @@ class RenderService:
                     bpy.ops.render.render(write_still=True)
                 bpy.context.view_layer.update()
                 visual = self._analyze_render(path, scene, cam, corners, resolution)
-                outputs.append({"view": view, "path": path, "visual": visual})
+                entry = {"view": view, "path": path, "visual": visual}
+                if overlay_mask_path and os.path.exists(overlay_mask_path):
+                    entry["overlay_path"] = self._overlay_silhouette(
+                        path, overlay_mask_path,
+                        overlay_color or (0.1, 0.9, 0.2))
+                outputs.append(entry)
         finally:
+            for ob in hidden_objs:
+                try:
+                    ob.hide_render = False
+                except Exception:
+                    pass
+            for ob in temp_objs:
+                try:
+                    bpy.data.objects.remove(ob, do_unlink=True)
+                except Exception:
+                    pass
+            for mat in temp_mats:
+                try:
+                    bpy.data.materials.remove(mat, do_unlink=True)
+                except Exception:
+                    pass
+            cam.data.type = old_cam_type
+            cam.data.ortho_scale = old_ortho_scale
             scene.render.engine = old_engine
             scene.camera = old_camera
             (scene.render.resolution_x, scene.render.resolution_y,
@@ -330,6 +393,164 @@ class RenderService:
         m["checks"] = checks
         m["ok"] = all(checks.values())
         return m
+
+    # -- diagnostic overlays (§8) -------------------------------------------
+
+    def _emission_mat(self, name: str, color: Tuple[float, float, float],
+                      alpha: float = 1.0):
+        mat = bpy.data.materials.new(name)
+        mat.use_nodes = True
+        nodes = mat.node_tree.nodes
+        for n in list(nodes):
+            nodes.remove(n)
+        out = nodes.new("ShaderNodeOutputMaterial")
+        if alpha >= 1.0:
+            em = nodes.new("ShaderNodeEmission")
+            em.inputs[0].default_value = (*color, 1.0)
+            mat.node_tree.links.new(em.outputs[0], out.inputs[0])
+        else:
+            bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+            bsdf.inputs["Base Color"].default_value = (*color, 1.0)
+            bsdf.inputs["Alpha"].default_value = alpha
+            mat.node_tree.links.new(bsdf.outputs[0], out.inputs[0])
+            mat.blend_method = 'BLEND'
+        return mat
+
+    def _add_diagnostic_overlays(self, obj, radius, wireframe,
+                                 show_landmarks, show_symmetry_plane,
+                                 show_component_boundaries, landmarks,
+                                 temp_mats):
+        """Create temporary, topology-faithful diagnostic geometry. Every
+        object/material returned here is removed after rendering; the user's
+        object is never modified."""
+        temp_objs: List = []
+        scene_coll = bpy.context.scene.collection
+        if wireframe:
+            dup = obj.copy()
+            dup.data = obj.data.copy()
+            dup.name = obj.name + "_ArtisanWire"
+            mod = dup.modifiers.new("artisan_wire", 'WIREFRAME')
+            mod.thickness = max(radius * 0.006, 1e-4)
+            mod.use_replace = True
+            mat = self._emission_mat("ArtisanWireMat", (0.05, 0.05, 0.05))
+            dup.data.materials.clear()
+            dup.data.materials.append(mat)
+            scene_coll.objects.link(dup)
+            temp_objs.append(dup)
+            temp_mats.append(mat)
+        if show_component_boundaries:
+            bm = bmesh.new()
+            bm.from_mesh(obj.data)
+            bnd_keys = {frozenset((e.verts[0].index, e.verts[1].index))
+                        for e in bm.edges if len(e.link_faces) != 2}
+            if bnd_keys:
+                for e in list(bm.edges):
+                    if frozenset((e.verts[0].index, e.verts[1].index)) \
+                            not in bnd_keys:
+                        bm.edges.remove(e)
+                keep = set()
+                for key in bnd_keys:
+                    keep.update(key)
+                for v in list(bm.verts):
+                    if v.index not in keep:
+                        bm.verts.remove(v)
+                me = bpy.data.meshes.new(obj.name + "_ArtisanBounds")
+                bm.to_mesh(me)
+                bm.free()
+                ob = bpy.data.objects.new(me.name, me)
+                ob.modifiers.new("skin", 'SKIN')
+                r = max(radius * 0.01, 1e-4)
+                for sv in me.skin_vertices[0].data:
+                    sv.radius = (r, r)
+                mat = self._emission_mat("ArtisanBoundsMat", (0.9, 0.1, 0.1))
+                me.materials.append(mat)
+                scene_coll.objects.link(ob)
+                temp_objs.append(ob)
+                temp_mats.append(mat)
+            else:
+                bm.free()
+        if show_landmarks and landmarks:
+            bm = bmesh.new()
+            bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1.0)
+            me = bpy.data.meshes.new("ArtisanMarkMesh")
+            bm.to_mesh(me)
+            bm.free()
+            mat = self._emission_mat("ArtisanMarkMat", (0.1, 0.9, 0.2))
+            me.materials.append(mat)
+            r = max(radius * 0.02, 1e-3)
+            for co in landmarks:
+                ob = bpy.data.objects.new("ArtisanMark", me)
+                ob.location = (co[0], co[1], co[2])
+                ob.scale = (r, r, r)
+                scene_coll.objects.link(ob)
+                temp_objs.append(ob)
+            temp_mats.append(mat)
+        if show_symmetry_plane:
+            ext = max(obj.dimensions) * 0.75 + radius * 0.2
+            bm = bmesh.new()
+            v1 = bm.verts.new((0, -ext, -ext))
+            v2 = bm.verts.new((0, ext, -ext))
+            v3 = bm.verts.new((0, ext, ext))
+            v4 = bm.verts.new((0, -ext, ext))
+            bm.faces.new((v1, v2, v3, v4))
+            me = bpy.data.meshes.new("ArtisanSymPlane")
+            bm.to_mesh(me)
+            bm.free()
+            ob = bpy.data.objects.new(me.name, me)
+            ob.location = obj.location
+            mat = self._emission_mat("ArtisanPlaneMat", (0.2, 0.4, 0.9),
+                                     alpha=0.3)
+            me.materials.append(mat)
+            scene_coll.objects.link(ob)
+            temp_objs.append(ob)
+            temp_mats.append(mat)
+        return temp_objs, temp_mats
+
+    def _overlay_silhouette(self, render_path: str, mask_path: str,
+                            color: Tuple[float, float, float]) -> str:
+        """Draw the reference silhouette boundary over a render and save a
+        separate overlay file (the render itself is left untouched)."""
+        from ..engine import silhouette as sil_engine
+        img = bpy.data.images.load(render_path)
+        try:
+            w, h = img.size
+            buf = list(img.pixels)
+        finally:
+            bpy.data.images.remove(img)
+        mimg = bpy.data.images.load(mask_path)
+        try:
+            mw, mh = mimg.size
+            mpx = list(mimg.pixels)
+        finally:
+            bpy.data.images.remove(mimg)
+        if (mw, mh) != (w, h):
+            # nearest resample of the mask to the render resolution
+            res_mask = bytearray(w * h)
+            for y in range(h):
+                for x in range(w):
+                    sx = min(x * mw // w, mw - 1)
+                    sy = min(y * mh // h, mh - 1)
+                    res_mask[y * w + x] = 1 if mpx[4 * (sy * mw + sx) + 3] \
+                        >= 0.5 else 0
+            mask = res_mask
+        else:
+            mask = bytearray(1 if mpx[4 * i + 3] >= 0.5 else 0
+                             for i in range(w * h))
+        for (x, y) in sil_engine.boundary_pixels(mask, w, h):
+            i = 4 * (y * w + x)
+            buf[i] = color[0]
+            buf[i + 1] = color[1]
+            buf[i + 2] = color[2]
+            buf[i + 3] = max(buf[i + 3], 1.0)
+        out_path = render_path[:-4] + "_overlay.png" \
+            if render_path.endswith(".png") else render_path + "_overlay.png"
+        out = bpy.data.images.new("overlay", w, h, alpha=True)
+        out.pixels = buf
+        out.filepath_raw = out_path
+        out.file_format = "PNG"
+        out.save()
+        bpy.data.images.remove(out)
+        return out_path
 
     @staticmethod
     def _pick_engine(scene) -> str:

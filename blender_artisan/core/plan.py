@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from ..engine.coords import VALID_ROLES as VALID_PLAN_VIEWS
+
 PLAN_SCHEMA_VERSION = 1
 
 # metrics understood by evaluate_plan, mapped from measurement dicts
@@ -24,9 +26,14 @@ NUMERIC_METRICS = (
     "height", "width", "depth",
     "volume", "surface_area", "symmetry_score",
     "vertex_count", "face_count", "components",
+    "silhouette_iou", "landmark_gap",
 )
 BOOL_METRICS = ("closed_manifold",)
 ALL_METRICS = NUMERIC_METRICS + BOOL_METRICS
+
+# criterion severity tiers (§6): mandatory constraints gate acceptance,
+# preferences and informational observations are reported but never fail
+SEVERITIES = ("mandatory", "preference", "informational")
 
 
 class PlanError(ValueError):
@@ -44,6 +51,14 @@ class PlanComponent:
     position: Optional[List[float]] = None
     symmetry: str = ""  # "" | "x" | "y" | "z" — bilateral symmetry requirement
     notes: str = ""
+    # reference-image ids (engine.references) that constrain this component
+    references: List[str] = field(default_factory=list)
+    # view roles this component must be verifiable from
+    required_views: List[str] = field(default_factory=list)
+    # silhouette IoU floor for this component's required views (0..1, 0=unset)
+    silhouette_tolerance: float = 0.0
+    # landmarks (engine.landmarks names) whose positions this component owns
+    landmark_targets: List[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -53,6 +68,10 @@ class PlanComponent:
             "position": list(self.position) if self.position else None,
             "symmetry": self.symmetry,
             "notes": self.notes,
+            "references": list(self.references),
+            "required_views": list(self.required_views),
+            "silhouette_tolerance": self.silhouette_tolerance,
+            "landmark_targets": list(self.landmark_targets),
         }
 
     @classmethod
@@ -65,6 +84,10 @@ class PlanComponent:
             position=list(d["position"]) if d.get("position") else None,
             symmetry=d.get("symmetry", ""),
             notes=d.get("notes", ""),
+            references=list(d.get("references") or []),
+            required_views=list(d.get("required_views") or []),
+            silhouette_tolerance=float(d.get("silhouette_tolerance", 0.0)),
+            landmark_targets=list(d.get("landmark_targets") or []),
         )
 
 
@@ -75,10 +98,13 @@ class PlanStage:
     operations: List[str] = field(default_factory=list)
     depends_on: List[str] = field(default_factory=list)
     note: str = ""
+    # component this stage builds (validated against declared components)
+    component: str = ""
 
     def to_dict(self) -> dict:
         return {"name": self.name, "operations": list(self.operations),
-                "depends_on": list(self.depends_on), "note": self.note}
+                "depends_on": list(self.depends_on), "note": self.note,
+                "component": self.component}
 
     @classmethod
     def from_dict(cls, d: dict) -> "PlanStage":
@@ -87,6 +113,7 @@ class PlanStage:
             operations=list(d.get("operations") or []),
             depends_on=list(d.get("depends_on") or []),
             note=d.get("note", ""),
+            component=d.get("component", ""),
         )
 
 
@@ -97,15 +124,23 @@ class AcceptanceCriterion:
     metric   one of ALL_METRICS
     target   number (numeric metrics) or bool (closed_manifold)
     tolerance absolute tolerance for numeric metrics (default 0.0 -> strict)
+    severity mandatory | preference | informational (default mandatory)
+    view     view role for silhouette_iou criteria
+    landmark landmark name for landmark_gap criteria
     """
     metric: str
     target: Any
     tolerance: float = 0.0
     description: str = ""
+    severity: str = "mandatory"
+    view: str = ""
+    landmark: str = ""
 
     def to_dict(self) -> dict:
         return {"metric": self.metric, "target": self.target,
-                "tolerance": self.tolerance, "description": self.description}
+                "tolerance": self.tolerance, "description": self.description,
+                "severity": self.severity, "view": self.view,
+                "landmark": self.landmark}
 
     @classmethod
     def from_dict(cls, d: dict) -> "AcceptanceCriterion":
@@ -114,6 +149,9 @@ class AcceptanceCriterion:
             target=d.get("target"),
             tolerance=float(d.get("tolerance", 0.0)),
             description=d.get("description", ""),
+            severity=d.get("severity", "mandatory"),
+            view=d.get("view", ""),
+            landmark=d.get("landmark", ""),
         )
 
 
@@ -148,6 +186,18 @@ class ConstructionPlan:
             if c.symmetry and c.symmetry not in ("x", "y", "z"):
                 problems.append(
                     f"component {c.name!r}: symmetry must be '', x, y, or z")
+            if not isinstance(c.references, list) or not all(
+                    isinstance(r, str) and r.strip() for r in c.references):
+                problems.append(
+                    f"component {c.name!r}: references must be a list of ids")
+            for v in c.required_views:
+                if v not in VALID_PLAN_VIEWS:
+                    problems.append(
+                        f"component {c.name!r}: required view {v!r} unknown; "
+                        f"expected one of {sorted(VALID_PLAN_VIEWS)}")
+            if c.silhouette_tolerance < 0 or c.silhouette_tolerance > 1:
+                problems.append(
+                    f"component {c.name!r}: silhouette_tolerance must be 0..1")
             if c.position is not None:
                 if len(c.position) != 3 or not all(
                         isinstance(v, (int, float)) for v in c.position):
@@ -166,6 +216,10 @@ class ConstructionPlan:
                 if dep not in seen_stages and dep not in {x.name for x in self.stages}:
                     problems.append(
                         f"stage {s.name!r} depends on unknown stage {dep!r}")
+            if s.component and s.component not in seen_components:
+                problems.append(
+                    f"stage {s.name!r} refers to unknown component "
+                    f"{s.component!r}")
         # cycle detection over declared dependencies
         deps = {s.name: [d for d in s.depends_on if d in seen_stages]
                 for s in self.stages}
@@ -193,6 +247,22 @@ class ConstructionPlan:
                     f"criterion metric {cr.metric!r} unknown; "
                     f"expected one of {sorted(ALL_METRICS)}")
                 continue
+            if cr.severity not in SEVERITIES:
+                problems.append(
+                    f"criterion {cr.metric!r}: severity {cr.severity!r} "
+                    f"invalid; expected one of {list(SEVERITIES)}")
+            if cr.metric == "silhouette_iou":
+                if not cr.view.strip():
+                    problems.append(
+                        "silhouette_iou criteria need a view role")
+                if not isinstance(cr.target, (int, float)) \
+                        or not 0.0 <= float(cr.target) <= 1.0:
+                    problems.append(
+                        "silhouette_iou target must be a number in 0..1")
+            if cr.metric == "landmark_gap":
+                if not cr.landmark.strip():
+                    problems.append(
+                        "landmark_gap criteria need a landmark name")
             if cr.metric in BOOL_METRICS:
                 if not isinstance(cr.target, bool):
                     problems.append(
@@ -234,7 +304,12 @@ class ConstructionPlan:
     # -- evaluation ------------------------------------------------------------
 
     @staticmethod
-    def _actual(metric: str, measurements: Dict[str, Any]) -> Any:
+    def _actual(metric: str, measurements: Dict[str, Any],
+                view: str = "", landmark: str = "") -> Any:
+        if metric == "silhouette_iou":
+            return (measurements.get("silhouettes") or {}).get(view)
+        if metric == "landmark_gap":
+            return (measurements.get("landmark_gaps") or {}).get(landmark)
         dims = measurements.get("dimensions")
         if metric == "dimension_x" and dims:
             return dims[0]
@@ -268,13 +343,16 @@ class ConstructionPlan:
         """
         results = []
         for cr in self.criteria:
-            actual = self._actual(cr.metric, measurements)
+            actual = self._actual(cr.metric, measurements, cr.view,
+                                  cr.landmark)
             entry = {
                 "metric": cr.metric,
                 "target": cr.target,
                 "tolerance": cr.tolerance,
                 "actual": actual,
                 "description": cr.description,
+                "severity": cr.severity,
+                "counted": cr.severity == "mandatory",
             }
             if actual is None:
                 entry["status"] = "unmeasured"
@@ -294,18 +372,39 @@ class ConstructionPlan:
                     entry["passed"] = False
                     entry["detail"] = f"non-numeric measurement {actual!r}"
                 else:
-                    delta = actual_f - target_f
-                    entry["status"] = "measured"
-                    entry["delta"] = round(delta, 6)
-                    entry["passed"] = abs(delta) <= max(cr.tolerance, 0.0) + 1e-9
-                    entry["detail"] = None if entry["passed"] else \
-                        f"off by {delta:+.6f} (tolerance {cr.tolerance})"
+                    if cr.metric == "silhouette_iou":
+                        # one-sided: target is the minimum acceptable IoU
+                        entry["status"] = "measured"
+                        entry["delta"] = round(actual_f - target_f, 6)
+                        entry["passed"] = actual_f >= target_f - 1e-9
+                        entry["detail"] = None if entry["passed"] else \
+                            f"IoU {actual_f:.6f} below floor {target_f}"
+                    elif cr.metric == "landmark_gap":
+                        # one-sided: target is the maximum allowed gap;
+                        # tolerance adds slack
+                        entry["status"] = "measured"
+                        entry["delta"] = round(actual_f - target_f, 6)
+                        entry["passed"] = \
+                            actual_f <= target_f + cr.tolerance + 1e-9
+                        entry["detail"] = None if entry["passed"] else \
+                            f"gap {actual_f:.6f} exceeds max " \
+                            f"{target_f + cr.tolerance}"
+                    else:
+                        delta = actual_f - target_f
+                        entry["status"] = "measured"
+                        entry["delta"] = round(delta, 6)
+                        entry["passed"] = \
+                            abs(delta) <= max(cr.tolerance, 0.0) + 1e-9
+                        entry["detail"] = None if entry["passed"] else \
+                            f"off by {delta:+.6f} (tolerance {cr.tolerance})"
             results.append(entry)
-        passed = sum(1 for r in results if r["passed"])
+        counted = [r for r in results if r["counted"]]
+        passed = len(counted) > 0 and all(r["passed"] for r in counted)
         return {
-            "passed": passed == len(results) and len(results) > 0,
+            "passed": passed,
             "n_criteria": len(results),
-            "n_passed": passed,
+            "n_passed": sum(1 for r in results if r["passed"]),
             "n_unmeasured": sum(1 for r in results if r["status"] == "unmeasured"),
+            "n_mandatory": len(counted),
             "results": results,
         }

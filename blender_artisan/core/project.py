@@ -113,6 +113,14 @@ class ProjectState:
         # current construction plan (core.plan.ConstructionPlan.to_dict()),
         # or None. Persisted so plans survive reload outside the transcript.
         self.plan: Optional[dict] = None
+        # reference-image definitions (engine.references.ReferenceSpec dicts)
+        # and landmark definitions (engine.landmarks dicts). Metadata only —
+        # image binaries never live here; references store paths/managed copies.
+        self.references: List[dict] = []
+        self.landmarks: List[dict] = []
+        # landmark constraints (engine.landmarks.validate_constraint dicts):
+        # distance / alignment / symmetry relationships between landmarks
+        self.landmark_constraints: List[dict] = []
         # last conversation snapshot for recovery after reopen/reload.
         # Messages only — never API keys or transport payloads.
         self.conversation: Optional[dict] = None
@@ -134,6 +142,9 @@ class ProjectState:
             "checkpoints": self.checkpoints,
             "current_revision": self.current_revision,
             "plan": self.plan,
+            "references": self.references,
+            "landmarks": self.landmarks,
+            "landmark_constraints": self.landmark_constraints,
             "conversation": self.conversation,
         }
         tmp = self.path + ".tmp"
@@ -163,6 +174,12 @@ class ProjectState:
         state.current_revision = payload.get("current_revision")
         plan = payload.get("plan")
         state.plan = plan if isinstance(plan, dict) else None
+        refs = payload.get("references")
+        state.references = refs if isinstance(refs, list) else []
+        lms = payload.get("landmarks")
+        state.landmarks = lms if isinstance(lms, list) else []
+        lmc = payload.get("landmark_constraints")
+        state.landmark_constraints = lmc if isinstance(lmc, list) else []
         conversation = payload.get("conversation")
         state.conversation = conversation if isinstance(conversation, dict) else None
         state.path = path
