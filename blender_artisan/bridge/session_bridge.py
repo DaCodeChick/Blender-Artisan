@@ -40,6 +40,8 @@ _MAX_TICK_ERRORS = 5
 
 def _make_tool_runner(ctx: BlenderContext) -> Callable[[str, dict], dict]:
     registry = ctx.registry
+    from ..agent.schema_cache import SchemaCache
+    schema_cache = SchemaCache(registry)
 
     def run(name: str, args: dict) -> dict:
         if name == "discover":
@@ -53,8 +55,12 @@ def _make_tool_runner(ctx: BlenderContext) -> Callable[[str, dict], dict]:
             }}
         if name == "describe":
             try:
-                schema = registry.describe(args["operation"])
-                return {"result": {"ok": True, "operation": "describe", "data": schema}}
+                schema, cached = schema_cache.get(args["operation"])
+                data = dict(schema)
+                data["cached"] = cached
+                data["schema_cache"] = schema_cache.stats()
+                return {"result": {"ok": True, "operation": "describe",
+                                   "data": data}}
             except Exception as exc:  # noqa: BLE001
                 from ..core.errors import as_error_dict
                 return {"result": {"ok": False, "operation": "describe",
@@ -62,7 +68,16 @@ def _make_tool_runner(ctx: BlenderContext) -> Callable[[str, dict], dict]:
         if name == "execute":
             op_name = args.get("operation", "")
             op_result = registry.execute(ctx, op_name, args.get("parameters") or {})
-            return {"result": op_result.to_dict()}
+            payload = op_result.to_dict()
+            if not payload.get("ok"):
+                err = payload.get("error") or {}
+                if err.get("code") == "E_VALIDATION":
+                    # authoritative compact schema so the model can correct
+                    # the named fields without a redundant describe (§3)
+                    hint = registry.schema_summary(op_name)
+                    if hint:
+                        payload["schema_hint"] = hint
+            return {"result": payload}
         if name == "inspect":
             target = args.get("target")
             try:
@@ -231,6 +246,17 @@ def _build_session() -> AgentSession:
                 return False
         return name == "checkpoint" and arguments.get("action") == "restore"
 
+    def progress_probe() -> dict:
+        """Best-effort live probe for the termination report (§8). Never
+        raises into the session; never drives control flow."""
+        try:
+            meshes = [o for o in bpy.data.objects if o.type == "MESH"]
+            return {"scene_objects": len(bpy.context.scene.objects),
+                    "mesh_objects": len(meshes),
+                    "scene_valid": True}
+        except Exception:  # noqa: BLE001
+            return {"scene_valid": None}
+
     return AgentSession(
         llm_runner=_background,
         tool_runner=_make_tool_runner(ctx),
@@ -240,6 +266,7 @@ def _build_session() -> AgentSession:
         vision=prefs.supports_vision if prefs.supports_vision else False,
         destructive_check=destructive_check,
         scene_context=scene_svc.selection_summary,
+        progress_probe=progress_probe,
     )
 
 

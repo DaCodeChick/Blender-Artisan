@@ -305,6 +305,55 @@ the deterministic expectation before accepting it.
   landmark bindings; one-sided semantics (IoU targets are floors, landmark
   gaps are ceilings); unmeasured mandatory criteria never pass.
 
+### Milestone 3.1: agent execution reliability
+
+- **Schema-first execution** (`agent/schema_cache.py`): the session-level
+  cache serves authoritative compact schemas (`required` / `optional` with
+  types, enums, bounds) keyed to the registry revision; any register /
+  unregister / clear invalidates it. `describe` reports whether its answer
+  was cached, and a validation failure carries a compact `schema_hint` so the
+  model can correct named fields without a redundant `describe`.
+- **Field-level validation diagnostics** (`core/registry.py`,
+  `core/params.py`): every `E_VALIDATION` envelope now states `phase`
+  (`validation` / `preconditions` / `lookup` / `execution`), whether the
+  operation `executed` (validation and precondition failures never do), the
+  operation name, and per-field `errors[]` with path, expected type /
+  constraint, submitted type, valid enum values, missing-required and
+  unknown-parameter entries. No stack traces reach the model or the chat;
+  the human-readable failure line surfaces the first field discrepancy.
+  Rejected calls provably do not mutate the scene (regression-tested).
+- **Bounded validation recovery** (`agent/session.py`): one corrected
+  attempt is armed per operation; resubmitting identical rejected arguments
+  is refused before dispatch (`E_IDENTICAL_RETRY`); a second distinct
+  validation failure exhausts automatic retries for that operation. Every
+  step is visible through events, and cancellation during recovery ends the
+  session as user-stopped.
+- **Budget semantics and stall bounding**: `iterations` counts model
+  requests (including reasoning-only and nudge turns); tool executions count
+  separately against `max_tool_calls`. Consecutive reasoning-only turns are
+  detected from observable events (never from prose claims) and terminate
+  with a report; a one-shot budget warning is injected before exhaustion;
+  budgets are never raised or silently reset. Progress comes only from tool
+  outcomes, checkpoints, satisfied constraints, plan passes and
+  measurements.
+- **Graceful termination reports** (§8 taxonomy): `completed`,
+  `user_stopped`, `budget_exhausted`, `tool_budget_exhausted`,
+  `validation_stopped`, `runtime_failure`, `prose_without_finish`,
+  `reasoning_stall`. Exhaustion/stall paths emit a local (no extra inference)
+  partial-progress report: completed operations, last success/failure with
+  error code, unmet plan criteria, latest checkpoint, a best-effort scene
+  probe, budget usage, elapsed time, and a suggested next action. Ending
+  without a `finish` call is never reported as success.
+- **Tool-result efficiency**: model-facing tool messages are capped
+  (`max_tool_result_chars`); oversized payloads are replaced by a truncation
+  notice while the full payload stays in the chat Debug timeline and project
+  record.
+- **Execution-discipline prompt** (`agent/prompts.py`): concise strategy once,
+  schema reuse, act once prerequisites are met, no re-litigating settled
+  decisions, deterministic geometry ops over hand-computed coordinate
+  arrays, no plan restatement. Reasoning is never truncated and tool calls
+  are never fabricated.
+
 ### Reproducible demonstration
 
 ```bash
@@ -350,12 +399,34 @@ production client with time-to-first-token instrumentation, and runs one
 small agent interaction (one `discover` call + final reply). When the server
 is unavailable it reports SKIPPED and exits 0.
 
+```bash
+./tests/run_live_regression.sh [report-json]
+python tests/repro_validation_burn.py   # deterministic failure reproduction
+```
+
+Milestone 3.1 live regression scenario (explicitly invoked, outside every
+normal suite): a nine-step bounded scenario (discover → describe → valid
+execute → inspect → deliberately malformed per-axis scale → field-level
+feedback → corrected scalar resubmit → continue → checkpoint/finish) against
+the real endpoint with the real registry and session machinery over a
+pure-python stub scene. It measures model requests, tool calls, successes,
+validation failures, recoveries, refused identical resubmissions,
+reasoning-only turns, budget consumption, time to first success, elapsed
+time, and the outcome classification, and asserts the observable reliability
+properties (field-level feedback naming `scale`, recovery within bound, no
+budget exhaustion, honest termination class). `tests/repro_validation_burn.py`
+is the deterministic (no-network) reproduction of the observed live failure:
+array `scale` rejected with field-level details, nonmutation, bounded
+recovery inside the real session, and a burn-script comparison showing the
+old semantics exhausting the budget while the new policy terminates with a
+partial-progress report.
+
 ## Testing
 
 Pure-python suite (no Blender needed):
 
 ```bash
-uv run pytest          # 274 tests: validation, registry, engine math
+uv run pytest          # 287 tests: validation, registry, engine math
                        # (deform/organic/metrics + selection, topology,
                        # loft, mirror, transform, render-imaging, coords,
                        # landmarks, references, silhouette projection),
@@ -363,7 +434,9 @@ uv run pytest          # 274 tests: validation, registry, engine math
                        # (SSE framing, fragment-ation, cancel), project
                        # state (incl. plan + reference persistence), agent
                        # session + conversational follow-ups, chat renderer,
-                       # construction plans (incl. M3 criteria)
+                       # construction plans (incl. M3 criteria), agent
+                       # execution reliability (schema cache, validation
+                       # envelopes, bounded recovery, stall/budget reports)
 ```
 
 Blender integration suites (headless, real Blender):
@@ -406,7 +479,7 @@ it. Screenshots land in a temp dir reported at the end of the run.
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 274 pure tests, all 18 + 23 + 7 + 11 headless Blender integration
+- All 287 pure tests, all 18 + 23 + 7 + 11 headless Blender integration
   checks, all 16 GUI verification steps, and all 33 GUI chat-workspace
   steps (two processes, including project reopen) pass.
 - Milestone 2 construction operations verified against real bmesh geometry
@@ -433,6 +506,18 @@ it. Screenshots land in a temp dir reported at the end of the run.
   time-to-first-token measured at 10.08 s, and one agent interaction reached
   `DONE` after a single `discover` tool call. With no server running it
   reports SKIPPED and exits 0.
+- The Milestone 3.1 live regression (`tests/run_live_regression.sh`,
+  explicitly invoked) passed against the local oMLX endpoint with the
+  discovered Qwen 4 35B-A3B model: 11–12 model requests against a budget of
+  24, the nine-step scenario completed (`DONE`, termination `completed`),
+  the deliberately malformed per-axis `scale` array rejected with field-level
+  feedback (`scale: expected type number, got list`), every validation
+  failure recovered within the one-corrected-attempt bound, zero
+  reasoning-only turns, time to first successful operation 2.27 s, total
+  elapsed 8.56 s. The deterministic reproduction
+  (`tests/repro_validation_burn.py`) passes all of its checks, including the
+  burn-script comparison (old semantics exhaust the budget; the bounded
+  policy terminates with a truthful partial-progress report).
 - Diagnostic render rig verified in Blender 5.3.1: the original defect
   (sun with default rotation + no ambient fill) rendered vertical walls
   pure black against the transparent film (measured dark-foreground
@@ -487,12 +572,13 @@ reconnect the existing chat without duplication.
 ### Known limitations
 
 - Live GUI session against a real inference server has not been exercised
-  in CI here; the live smoke runs headless (no GUI). Streaming and
-  completion are covered against a local scripted OpenAI-compatible SSE
-  server (wire-format compatibility), and the headless live smoke proves
-  real-model compatibility for chat + one agent turn. The configuration UI
-  and chat workspace are verified in a real Blender GUI window with an
-  isolated profile (run_gui_tests.sh).
+  in CI here; the live smoke and live regression run headless (no GUI).
+  Streaming and completion are covered against a local scripted
+  OpenAI-compatible SSE server (wire-format compatibility), and the headless
+  live runs prove real-model compatibility for chat, one agent turn, and the
+  nine-step reliability scenario. The configuration UI and chat workspace
+  are verified in a real Blender GUI window with an isolated profile
+  (run_gui_tests.sh).
 - Reference images are managed, calibrated, and compared, but there is no
   AI image generation/enhancement and no semantic feature recognition:
   references are ingested as provided and compared mechanically.

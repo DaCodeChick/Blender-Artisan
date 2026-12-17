@@ -95,6 +95,16 @@ class OperationRegistry:
     def __init__(self) -> None:
         self._ops: Dict[str, Operation] = {}
         self._call_log: List[dict] = []
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        """Monotonic counter incremented on every registration change.
+
+        Consumers (e.g. the agent session's schema cache) can hold schemas
+        keyed to a revision and drop them when the registry changes.
+        """
+        return self._revision
 
     # -- registration -----------------------------------------------------
 
@@ -104,12 +114,16 @@ class OperationRegistry:
         if op.name in self._ops:
             raise ValueError(f"Operation {op.name!r} already registered")
         self._ops[op.name] = op
+        self._revision += 1
 
     def unregister(self, name: str) -> None:
-        self._ops.pop(name, None)
+        if self._ops.pop(name, None) is not None:
+            self._revision += 1
 
     def clear(self) -> None:
-        self._ops.clear()
+        if self._ops:
+            self._ops.clear()
+            self._revision += 1
 
     def get(self, name: str) -> Operation:
         op = self._ops.get(name)
@@ -152,6 +166,37 @@ class OperationRegistry:
     def describe(self, name: str) -> dict:
         return self.get(name).to_schema_dict()
 
+    def schema_summary(self, name: str) -> Optional[dict]:
+        """Compact authoritative parameter summary for error feedback.
+
+        Lets a model fix a rejected call without a redundant describe:
+        required/optional parameter names with types, bounds, and enum
+        choices. Never a competing schema definition — derived from the
+        same registered ParamGroup.
+        """
+        op = self._ops.get(name)
+        if op is None:
+            return None
+
+        def _brief(spec) -> dict:
+            out: dict = {"name": spec.name, "type": spec.type}
+            if spec.required:
+                out["required"] = True
+            if spec.enum:
+                out["enum"] = list(spec.enum)
+            if spec.type in ("number", "integer"):
+                if spec.min is not None:
+                    out["min"] = spec.min
+                if spec.max is not None:
+                    out["max"] = spec.max
+            return out
+
+        return {
+            "name": op.name,
+            "required": [_brief(s) for s in op.params.specs if s.required],
+            "optional": [_brief(s) for s in op.params.specs if not s.required],
+        }
+
     def suggest(self, name: str, limit: int = 5) -> List[str]:
         """Fuzzy-ish suggestions for an unknown operation name."""
         parts = name.lower().replace("-", "_").split(".")
@@ -187,6 +232,8 @@ class OperationRegistry:
             return OperationResult(ok=False, operation=name, error=exc.to_dict())
 
         start = time.monotonic()
+        phase = "execution"
+        executed = False
         try:
             merged = op.validate(params)
             if op.preconditions is not None:
@@ -200,6 +247,7 @@ class OperationRegistry:
                     "Operation is destructive and approval was not granted",
                     operation=name,
                 )
+            executed = True
             data = op.handler(ctx, merged)
             if not isinstance(data, dict):
                 data = {"result": data} if data is not None else {}
@@ -211,8 +259,20 @@ class OperationRegistry:
             )
         except ArtisanError as exc:
             err = exc.to_dict()
+            phase = {
+                ValidationError: "validation",
+                PreconditionsError: "preconditions",
+                UnknownOperationError: "lookup",
+            }.get(type(exc), "execution")
+            executed = phase == "execution"
         except Exception as exc:  # noqa: BLE001 — normalize everything
             err = as_error_dict(exc)
+        # actionable diagnostics: which stage rejected the call, and whether
+        # any handler ran (validation/precondition rejections execute nothing)
+        details = err.setdefault("details", {})
+        details["phase"] = phase
+        details["executed"] = executed
+        details["operation"] = name
         result = OperationResult(
             ok=False, operation=name, error=err,
             duration_ms=(time.monotonic() - start) * 1000.0,

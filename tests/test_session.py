@@ -286,8 +286,30 @@ def test_prose_without_tools_nudged_once(tmp_path):
     ]
     session, _ = make_session(script, tmp_path=tmp_path)
     session.submit_task("t")
+    # M3.1 §7: the nudge fires once; a second consecutive prose turn is a
+    # reasoning-only stall and terminates with a report (never a false DONE)
+    assert drain(session) == SessionState.FAILED
+    nudges = [m for m in session.messages
+              if str(m.get("content", "")).startswith("Continue working:")]
+    assert len(nudges) == 1
+    assert session.termination_reason == "reasoning_stall"
+    assert session.termination_report["reason"] == "reasoning_stall"
+
+
+def test_prose_done_only_when_configured_allows_three(tmp_path):
+    script = [
+        text("I will build a blob."),
+        text("Still thinking..."),
+    ]
+    session, _ = make_session(
+        script, tmp_path=tmp_path,
+        config=SessionConfig(max_iterations=20, max_tool_calls=50,
+                             max_reasoning_only_turns=3))
+    session.submit_task("t")
     assert drain(session) == SessionState.DONE
-    assert session.result_summary == "Still thinking..."
+    assert session.termination_reason == "prose_without_finish"
+    assert session.result_summary.startswith(
+        "[ended without a finish call — not verified complete]")
 
 
 def test_history_recorded_to_project(tmp_path):

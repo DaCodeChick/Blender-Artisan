@@ -159,32 +159,32 @@ def _validate_value(value: Any, spec: ParamSpec, path: str, errors: List[dict]) 
     t = spec.type
     if t == "string":
         if not isinstance(value, str):
-            errors.append({"path": path, "error": f"expected string, got {_typename(value)}"})
+            errors.append({"path": path, "error": f"expected type string, got {_typename(value)}"})
         elif spec.min is not None and len(value) < int(spec.min):
             errors.append({"path": path, "error": f"string shorter than {spec.min}"})
         elif spec.max is not None and len(value) > int(spec.max):
             errors.append({"path": path, "error": f"string longer than {spec.max}"})
     elif t == "integer":
         if isinstance(value, bool) or not isinstance(value, int):
-            errors.append({"path": path, "error": f"expected integer, got {_typename(value)}"})
+            errors.append({"path": path, "error": f"expected type integer, got {_typename(value)}"})
         else:
             _check_bounds(value, spec, path, errors)
     elif t == "number":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            errors.append({"path": path, "error": f"expected number, got {_typename(value)}"})
+            errors.append({"path": path, "error": f"expected type number, got {_typename(value)}"})
         else:
             _check_bounds(float(value), spec, path, errors)
     elif t == "boolean":
         if not isinstance(value, bool):
-            errors.append({"path": path, "error": f"expected boolean, got {_typename(value)}"})
+            errors.append({"path": path, "error": f"expected type boolean, got {_typename(value)}"})
     elif t == "enum":
         if not isinstance(value, str):
-            errors.append({"path": path, "error": f"expected string, got {_typename(value)}"})
+            errors.append({"path": path, "error": f"expected type string, got {_typename(value)}"})
         elif value not in spec.enum:
-            errors.append({"path": path, "error": f"invalid choice", "allowed": list(spec.enum)})
+            errors.append({"path": path, "error": "invalid choice", "allowed": list(spec.enum)})
     elif t == "array":
         if not isinstance(value, (list, tuple)):
-            errors.append({"path": path, "error": f"expected array, got {_typename(value)}"})
+            errors.append({"path": path, "error": f"expected type array, got {_typename(value)}"})
             return
         if spec.min_items is not None and len(value) < spec.min_items:
             errors.append({"path": path, "error": f"array needs at least {spec.min_items} items"})
@@ -194,7 +194,7 @@ def _validate_value(value: Any, spec: ParamSpec, path: str, errors: List[dict]) 
             _validate_value(item, spec.items, f"{path}[{i}]", errors)
     elif t == "object":
         if not isinstance(value, dict):
-            errors.append({"path": path, "error": f"expected object, got {_typename(value)}"})
+            errors.append({"path": path, "error": f"expected type object, got {_typename(value)}"})
             return
         if not spec.properties:
             return  # free-form map: contents validated by the handler
