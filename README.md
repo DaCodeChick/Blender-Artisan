@@ -77,7 +77,8 @@ destructiveness, logged into the persistent project database, and versioned.
 
 `<project_dir>/project.json` (default: `<blend dir>/.artisan/`) records
 objectives, constraints, stable object identities, the full operation
-history, geometry revisions, evaluation results, and the checkpoint index.
+history, geometry revisions, evaluation results, the current construction
+plan, and the checkpoint index.
 Checkpoints are real `.blend` copies under `.artisan/checkpoints/`;
 renders go to `.artisan/renders/`. The LLM transcript is never the source
 of truth.
@@ -212,38 +213,87 @@ If the configured model has no vision capability, renders are still written
 to disk but the harness explicitly tells the model they were *not* sent —
 visual evaluation is never faked; geometric metrics are used instead.
 
-## Current operation catalog (Milestone 1)
+## Current operation catalog (Milestones 1 + 2)
 
 | Namespace | Operations |
 |---|---|
 | scene | `list_objects` |
-| mesh | `primitive_add`, `create_organic`, `measure`, `inspect`, `symmetry`, `voxel_remesh`, `shade_smooth`, `duplicate`, `delete` |
+| mesh | `primitive_add`, `create_organic`, `measure`, `inspect`, `symmetry`, `voxel_remesh`, `shade_smooth`, `duplicate`, `delete`, **`loft`**, **`extrude_faces`**, **`inset_faces`**, **`bridge_loops`**, **`subdivide_edges`**, **`transform_region`**, **`symmetrize`**, **`topology`** |
 | sculpt | `local_deform` (inflate/move/shrink w/ falloff + displacement cap), `smooth_region` (localized Laplacian), `blend_masses` (voxel merge + relax) |
 | render | `views` (front/side/rear/left/top/three_quarter diagnostic renders) |
 | checkpoint | `save`, `list`, `restore` |
+| plan | **`set`**, **`get`**, **`check`** (construction plans: components, stages, measurable acceptance criteria) |
 
 All geometry operations are backed by real algorithms (falloff-weighted
 displacement fields, seeded organic shape fields, voxel remeshing, measured
-symmetry/volume/proportion metrics) — not renamed primitive transforms.
+symmetry/volume/proportion metrics, deterministic lofting, spatial selectors,
+pure topology analysis) — not renamed primitive transforms.
 `mesh.create_organic` is deterministic per seed, so revisions are
-reproducible.
+reproducible; `mesh.loft` verifies its produced vertex/face structure against
+the deterministic expectation before accepting it.
+
+### Milestone 2: controlled construction and refinement
+
+- **Structured construction**: `mesh.loft` skins a connected surface through
+  cross-section profiles (equal point counts required; side walls via
+  Blender's `bridge_loops`, n-gon caps); `mesh.extrude_faces` /
+  `mesh.inset_faces` edit faces identified by a *spatial selector* (sphere or
+  box, optional normal-direction filter) — never by unstable vertex indices;
+  `mesh.bridge_loops` joins two compatible boundary loops and *refuses*
+  unequal loops (verified: unequal bridging produces non-manifold garbage);
+  `mesh.subdivide_edges` controls cuts, quad grid fill, and edge-loop
+  placement (`edge_percent`); `mesh.transform_region` applies rigid
+  translate/rotate/scale to a selected region.
+- **Topology-aware refinement**: `mesh.topology` reports components, boundary
+  /non-manifold/wire edges, loose vertices, degenerate faces, and Euler
+  characteristic; every mutating operation returns a `topology_delta`
+  (vertex/edge/face/component counts before → after). `mesh.symmetrize`
+  pairs mirror vertices and reports `unmatched` honestly instead of
+  inventing geometry.
+- **Shape planning**: `plan.set` stores a validated plan (named components
+  with dimensional targets and symmetry requirements, ordered stages with
+  dependencies, measurable acceptance criteria) in project state; `plan.check`
+  measures the object and evaluates every criterion — unmeasurable criteria
+  are reported `unmeasured`, never silently passed.
+- **Failure safety**: parameters are schema- and semantically validated
+  before mutation; an empty selection is an error; bmesh work happens on a
+  copy and the mesh is only replaced after every step succeeds, so a failed
+  refinement cannot corrupt accepted geometry (verified byte-identical).
+
+### Reproducible demonstration
+
+```bash
+./tests/run_head_demo.sh [blender] [output-dir]
+```
+
+Builds a stylized, symmetrical head base (distinct cranium, jaw, chin, and
+open neck connection) through the same registry the agent uses: plan →
+loft → topology inspect → symmetrize → targeted chin refinement → a
+*failed* refinement that must not corrupt geometry → plan.check →
+checkpoint → diagnostic renders. Writes `head_base_report.json` and exits
+nonzero on any broken invariant. Numeric metrics verify geometry and
+topology only; visual quality is left to the saved renders and a human or
+vision reviewer — never claimed from metrics alone.
 
 ## Testing
 
 Pure-python suite (no Blender needed):
 
 ```bash
-uv run pytest          # 114 tests: validation, registry, engine math,
-                       # LLM parsing/recovery, HTTP client, streaming
-                       # (SSE framing, fragmentation, cancel), project
-                       # state, agent session + conversational
-                       # follow-ups, chat renderer
+uv run pytest          # 209 tests: validation, registry, engine math
+                       # (deform/organic/metrics + selection, topology,
+                       # loft, mirror, transform), LLM parsing/recovery,
+                       # HTTP client, streaming (SSE framing, fragment-
+                       # ation, cancel), project state (incl. plan
+                       # persistence), agent session + conversational
+                       # follow-ups, chat renderer, construction plans
 ```
 
-Blender integration suite (headless, real Blender):
+Blender integration suites (headless, real Blender):
 
 ```bash
-./tests/run_blender_tests.sh        # or: blender --background --python tests/blender/test_ops_blender.py
+./tests/run_blender_tests.sh      # Milestone 1: 18 checks
+./tests/run_construct_tests.sh    # Milestone 2: 23 checks
 ```
 
 Covers: catalog registration, deterministic organic mesh creation,
@@ -277,9 +327,19 @@ it. Screenshots land in a temp dir reported at the end of the run.
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 148 pure tests, all 18 headless Blender integration checks, all 16
-  GUI verification steps, and all 33 GUI chat-workspace steps (two
+- All 209 pure tests, all 18 + 23 headless Blender integration checks,
+  all 16 GUI verification steps, and all 33 GUI chat-workspace steps (two
   processes, including project reopen) pass.
+- Milestone 2 construction operations verified against real bmesh geometry
+  in Blender 5.3.1: lofted caps produce closed manifolds (Euler 2), open
+  lofts report their rim boundary edges, extrude/inset/bridge/subdivide
+  keep the surface manifold, region transforms touch only selected
+  vertices, symmetrize raises measured symmetry to 1.0, and a failed
+  refinement (empty selector) errors without altering the mesh.
+- The head-base demonstration (`tests/run_head_demo.sh`) passes all 9
+  geometry/topology invariants and all 4 plan acceptance criteria, and
+  saves diagnostic renders; the report states explicitly that visual
+  quality is not asserted from metrics.
 - Addon registers/unregisters cleanly inside Blender (panel, operators,
   scene properties, preferences).
 - UI logging is centralized in `bridge/ui_log.py`: thread-safe queue on
@@ -329,10 +389,13 @@ reconnect the existing chat without duplication.
   proves wire-format compatibility but *not* real-model compatibility.
   The configuration UI and chat workspace are verified in a real Blender
   GUI window with an isolated profile (run_gui_tests.sh).
-- No reference-image system yet (Milestone 2): entity/reference tracking
-  fields exist in project state, but image ingestion is not implemented.
+- No reference-image system yet: entity/reference tracking fields exist in
+  project state, but image ingestion is not implemented.
 - Wireframe/clay render modes, silhouette comparison, and landmark metrics
   are not yet implemented; current renders are shaded solid views.
+- The head-base demonstration verifies geometry and topology, not likeness:
+  the lofted profile stack is a stylized blockout, and "looks like a head"
+  remains a human/vision judgment (the demo says so in its report).
 - Only one concurrent agent session; single-scene projects.
 - `checkpoint.restore` reopens the blend file, discarding unsaved changes
   (gated behind user approval).
@@ -341,8 +404,10 @@ reconnect the existing chat without duplication.
 
 1. Reference-image management: ingest images, entity/reference associations,
    multi-view bookkeeping; feed references into vision evaluations.
-2. richer sculpt vocabulary: crease/carve with controlled falloff,
+2. Richer sculpt vocabulary: crease/carve with controlled falloff,
    proportional landmark protection, mirrored deformation.
 3. Silhouette + landmark comparison against references; objective
    evaluation deltas driving the correction loop.
+4. Hard-surface construction set: parametric extrusion/inset/boolean
+   workflows built on the Milestone-2 region-editing operations.
 4. Hard-surface ops: parametric extrusion/inset/boolean construction set.

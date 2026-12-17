@@ -26,6 +26,10 @@ WORKFLOW (repeat as needed):
 RULES:
 - Every execute result has {ok, data|error}. If ok is false, read the error
   and adapt; never retry the exact same failing call blindly.
+- For multi-part subjects, record construction intent with plan.set and
+  verify acceptance criteria with plan.check; identify edit regions with
+  spatial selectors, never vertex/face indices (they shift under topology
+  changes).
 - Prefer semantic operations (local deform, organic shaping) over stacking
   primitives. Primitives are intermediate construction aids only.
 - Distinguish observed requirements from inferred ones. A single 2D image

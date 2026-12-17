@@ -1,9 +1,10 @@
 """Operation catalog: registers engine algorithms into the internal API.
 
 Namespaces: scene, mesh (construction/inspection), sculpt (localized
-organic operations), render, checkpoint. Every handler receives the
-BlenderContext and validated params; every mutation goes through the
-registry so it is logged, validated, and recoverable.
+organic operations), render, checkpoint, plan (construction plans).
+Every handler receives the BlenderContext and validated params; every
+mutation goes through the registry so it is logged, validated, and
+recoverable.
 """
 
 from __future__ import annotations
@@ -114,6 +115,10 @@ def register_all() -> None:
     _register_sculpt_ops(registry)
     _register_render_ops(registry)
     _register_checkpoint_ops(registry)
+    # Milestone 2: structured construction + plans. Imported here (not at
+    # module top) because construction.py reuses this module's helpers.
+    from .construction import register_construction_ops
+    register_construction_ops(registry)
     global REGISTRY
     REGISTRY = registry
 
@@ -221,9 +226,11 @@ def _register_mesh_ops(reg: OperationRegistry) -> None:
         name="mesh.inspect",
         summary="Topology quality report.",
         description="Mesh integrity analysis: non-manifold edges, loose "
-                    "vertices, face-size histogram, closed-manifold status.",
+                    "vertices, face-size histogram, closed-manifold status, "
+                    "plus connected components, boundary/wire edges, "
+                    "degenerate faces, and Euler characteristic.",
         params=ParamGroup([_obj_spec()]),
-        tags=["mesh", "inspect", "topology", "integrity"],
+        tags=["mesh", "inspect", "topology", "integrity", "components"],
         handler=lambda ctx, p: ctx.scene.object_info(p["object"]),
     ))
 

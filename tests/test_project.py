@@ -60,3 +60,34 @@ def test_inventory_summary(tmp_path):
     summary = state.inventory_summary()
     assert summary["objects"][0]["name"] == "Cube"
     assert summary["objects"][0]["created_by"] == "user"
+
+
+def test_plan_persists_across_reload(tmp_path):
+    from blender_artisan.core.plan import ConstructionPlan
+    state = ProjectState(str(tmp_path))
+    plan = ConstructionPlan.from_dict({
+        "title": "head base",
+        "components": [{"name": "cranium", "symmetry": "x"}],
+        "stages": [{"name": "build", "operations": ["mesh.loft"]}],
+        "criteria": [{"metric": "height", "target": 2.6, "tolerance": 0.2}],
+    })
+    state.plan = plan.to_dict()
+    state.save()
+    loaded = ProjectState.load(str(tmp_path))
+    assert loaded.plan is not None
+    assert loaded.plan["title"] == "head base"
+    assert loaded.plan["criteria"][0]["metric"] == "height"
+
+
+def test_plan_defaults_to_none_and_tolerates_bad_payload(tmp_path):
+    state = ProjectState(str(tmp_path))
+    assert state.plan is None
+    state.save()
+    # corrupt the plan field; load must not crash
+    with open(state.path) as fh:
+        payload = json.load(fh)
+    payload["plan"] = "not-a-dict"
+    with open(state.path, "w") as fh:
+        json.dump(payload, fh)
+    loaded = ProjectState.load(str(tmp_path))
+    assert loaded.plan is None

@@ -110,6 +110,9 @@ class ProjectState:
         self.evaluations: List[dict] = []
         self.checkpoints: List[dict] = []
         self.current_revision: Optional[str] = None
+        # current construction plan (core.plan.ConstructionPlan.to_dict()),
+        # or None. Persisted so plans survive reload outside the transcript.
+        self.plan: Optional[dict] = None
         # last conversation snapshot for recovery after reopen/reload.
         # Messages only — never API keys or transport payloads.
         self.conversation: Optional[dict] = None
@@ -130,6 +133,7 @@ class ProjectState:
             "evaluations": self.evaluations,
             "checkpoints": self.checkpoints,
             "current_revision": self.current_revision,
+            "plan": self.plan,
             "conversation": self.conversation,
         }
         tmp = self.path + ".tmp"
@@ -157,6 +161,8 @@ class ProjectState:
         state.evaluations = payload.get("evaluations", [])
         state.checkpoints = payload.get("checkpoints", [])
         state.current_revision = payload.get("current_revision")
+        plan = payload.get("plan")
+        state.plan = plan if isinstance(plan, dict) else None
         conversation = payload.get("conversation")
         state.conversation = conversation if isinstance(conversation, dict) else None
         state.path = path

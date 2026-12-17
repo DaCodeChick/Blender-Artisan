@@ -21,6 +21,7 @@ from ..core.errors import ArtisanError, ExecutionError, PreconditionsError
 from ..core.project import ProjectState
 from ..core.registry import OperationRegistry
 from ..engine import metrics as gm
+from ..engine import topology as gt
 
 AGENT_COLLECTION = "ArtisanAgent"
 
@@ -110,6 +111,9 @@ class SceneService:
         finally:
             bm.free()
         bb = gm.bounding_box(positions)
+        edges = [(e.vertices[0], e.vertices[1]) for e in me.edges]
+        faces = [list(poly.vertices) for poly in me.polygons]
+        deep = gt.topology_report(positions, edges, faces)
         return {
             "name": obj.name,
             "vertices": len(me.vertices),
@@ -123,6 +127,12 @@ class SceneService:
                 "loose_vertices": loose_verts,
                 "face_size_histogram": {str(k): v for k, v in sorted(face_sizes.items())},
                 "closed_manifold": non_manifold == 0 and loose_verts == 0,
+                # deep analysis (pure engine.topology) — additive keys
+                "components": deep["components"],
+                "boundary_edges": deep["boundary_edges"],
+                "wire_edges": deep["wire_edges"],
+                "degenerate_faces": deep["degenerate_faces"],
+                "euler_characteristic": deep["euler_characteristic"],
             },
         }
 
@@ -175,6 +185,12 @@ class RenderService:
 
         cam, light = self._camera_rig(target=obj)
         light.location = center + Vector((2.0, -2.0, 4.0)) * max_dim
+        # Aim the sun at the target. Without this the sun keeps its default
+        # rotation (straight down -Z), which leaves vertical walls unlit
+        # against the transparent film — the diagnostic renders then hide
+        # the very geometry they are meant to show.
+        light.rotation_euler = (
+            center - light.location).to_track_quat("-Z", "Y").to_euler()
 
         old_engine = scene.render.engine
         old_camera = scene.camera
