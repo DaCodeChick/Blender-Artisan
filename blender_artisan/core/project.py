@@ -121,6 +121,11 @@ class ProjectState:
         # landmark constraints (engine.landmarks.validate_constraint dicts):
         # distance / alignment / symmetry relationships between landmarks
         self.landmark_constraints: List[dict] = []
+        # M5 Stage A: classified reference-to-geometry measurements
+        # (core.evidence.validate_measurement dicts: observed /
+        # user_specified / derived / assumed / unknown). Additive; legacy
+        # project.json files without this key load as an empty list.
+        self.measurements: List[dict] = []
         # NOTE (M4 §13): conversational history belongs to the external
         # agent. Legacy project.json files may still carry a "conversation"
         # key; it is ignored on load and never written again.
@@ -146,6 +151,7 @@ class ProjectState:
             "references": self.references,
             "landmarks": self.landmarks,
             "landmark_constraints": self.landmark_constraints,
+            "measurements": self.measurements,
         }
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -180,6 +186,9 @@ class ProjectState:
         state.landmarks = lms if isinstance(lms, list) else []
         lmc = payload.get("landmark_constraints")
         state.landmark_constraints = lmc if isinstance(lmc, list) else []
+        measurements = payload.get("measurements")
+        state.measurements = (
+            measurements if isinstance(measurements, list) else [])
         state.path = path
         return state
 

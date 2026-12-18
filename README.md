@@ -321,6 +321,63 @@ the deterministic expectation before accepting it.
   connected clients, approvals with local fallback, cancellation, recent
   errors, diagnostics) replaces the chat surface.
 
+### Milestone 5: reference-driven geometry reconstruction
+
+- **Evidence contract** (`core/evidence.py`): every reference-to-geometry
+  measurement carries one of five classes — `observed`, `user_specified`,
+  `derived`, `assumed`, `unknown` — with frame, units, and source.
+  Assumptions are never silently promoted into observations: promotion is an
+  explicit, recorded operation (full provenance history kept) and promoting
+  to `observed` requires an evidence reference. Measurements persist in the
+  project state (`ProjectState.measurements`, additive; legacy files load
+  as empty).
+- **Deterministic benchmark** (`tests/m5_fixture.py`): the "Offset Gearbox
+  Housing" — a lofted tapered housing, an asymmetric +X protrusion whose
+  axis is offset upward, and an off-center base plate (three separate
+  editable components, explicit symmetry/asymmetry). Genuine orthographic
+  front/left/right references are rendered from the ground truth with exact
+  per-view calibration; the ground-truth blend is generated independently
+  and stays hidden from the reconstruction side. `fixture.json` carries the
+  structured measurements, landmarks, mandatory constraints, derived
+  construction profiles, and **pre-registered** acceptance thresholds
+  (per-view IoU — never averaged, worst-view rule; landmark displacement;
+  bbox/center/dimension errors; topology invariants). Thresholds are fixed
+  at fixture time and never lowered afterwards.
+- **Bounded refinement** (`tests/m5_reconstruct.py`): construct from the
+  structured constraints → measure per-view union silhouette IoU + landmark
+  verification + topology → select the smallest correction addressing the
+  largest measured discrepancy → checkpoint → apply → re-evaluate → keep or
+  restore. Fixed budgets (iterations, corrections, no-improvement stop);
+  every correction is motivated by a measured discrepancy, never by prose.
+  A documented planning decision replaced extruding the tapered housing's
+  top cap (measured to leave a taper-continuation residual below the
+  pre-registered front-view threshold) with an exact re-loft.
+- **Assembly comparison** (`silhouette.compare` `objects` parameter):
+  additive union projection of several meshes against one reference — a
+  single component's projection cannot measure an assembly's silhouette
+  agreement. Per-view mandatory; the worst view governs.
+- **Landmark verification fixes**: verification now measures distance to the
+  component's *surface* (`closest_point_on_mesh`, vertex-scan fallback) —
+  center-of-face landmarks no longer report false violations — and honors
+  the landmark `component` field (`not_applicable` against other components;
+  `"A/B interface"` landmarks apply to A). A check without an object reports
+  its unverified state explicitly.
+- **Independent evaluation** (`tests/m5_independent_eval.py`): the final
+  scene is judged against the hidden ground truth by an evaluator that never
+  reads the reconstruction's own report — per-view IoU, landmark surface
+  displacement, bbox/center/dimension errors, and independent bmesh topology
+  against the fixture's pre-registered thresholds, with overlay/mask
+  diagnostics and a human-readable summary. Repeatability is verified across
+  two independent runs (`tests/run_m5_eval.sh`).
+- **Live integration** (`tests/run_pi_m5_live.sh`): the real Pi CLI (RPC
+  mode) with the real extension and the user's configured local model
+  performed the reconstruction inside a real interactive Blender GUI from a
+  task brief + fixture only (no scripted tool sequence — the model plans).
+  The ground truth was never provided (verified: no tool parameter ever
+  references it); the final scene passed the independent evaluator. This is
+  **measurement-driven reconstruction**, not image-to-3D: the text-only
+  model never sees images and reports only tool-returned measurements.
+
 ### Reproducible demonstration
 
 ```bash
@@ -360,13 +417,15 @@ and likeness (likeness never claimed). Exits nonzero if any invariant fails.
 Pure-python suite (no Blender needed):
 
 ```bash
-uv run pytest          # 183 tests: validation, registry, engine math
+uv run pytest          # 202 tests: validation, registry, engine math
                        # (deform/organic/metrics + selection, topology,
                        # loft, mirror, transform, render-imaging, coords,
                        # landmarks, references, silhouette projection,
                        # acquisition guards), project state (incl. plan +
-                       # reference persistence), backend protocol
-                       # (envelopes, codes, dedup, service dispatch)
+                       # reference + measurement persistence), evidence
+                       # contract (classification, promotion rules),
+                       # backend protocol (envelopes, codes, dedup,
+                       # service dispatch)
 ```
 
 Blender integration suites (headless, real Blender):
@@ -396,6 +455,18 @@ Headless failure/recovery and restore suites:
 ```bash
 ./tests/run_restore_tests.sh          # M4.2: 10 restore-lifecycle checks
 ./tests/run_failure_recovery_tests.sh # M4.3 B6: 6 fault-injection scenarios
+./tests/run_m5_ops_tests.sh           # M5: union comparison + landmark
+                                      # verification regressions: 4 checks
+```
+
+Milestone 5 benchmark (deterministic, headless):
+
+```bash
+./tests/run_m5_fixture.sh [dir]      # generate benchmark + hidden GT
+./tests/run_m5_reconstruct.sh [fixture] [out]  # baseline + bounded
+                                      # refinement + acceptance report
+./tests/run_m5_eval.sh [fixture]     # independent GT evaluation ×2 runs
+                                      # + repeatability check
 ```
 
 Live external-agent verification (explicitly invoked, never in normal
@@ -407,11 +478,15 @@ suites; an unavailable backend/agent must not fail normal suites):
 # real Pi (RPC mode) + real extension + configured local model driving a
 # REAL interactive Blender GUI; approvals via the Pi extension-UI
 # sub-protocol; observable-state verification afterwards
+./tests/run_pi_m5_live.sh [report-json] [timeout-seconds]  # M5 Gate 3:
+# real Pi + real extension + configured local model performing a
+# measurement-driven reconstruction in a REAL interactive GUI; hidden
+# ground truth judged by the independent evaluator afterwards
 ```
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 193 pure tests, all 12 + 14 + 10 + 6 + 9 + 23 + 7 + 11 headless
+- All 202 pure tests, all 12 + 14 + 10 + 6 + 9 + 23 + 7 + 11 + 4 headless
   Blender integration checks, the GUI configuration suite, the GUI backend
   responsiveness suite, and the M4.2 GUI restore suite (10 checks) pass.
 - M4.2 safe restore: approved checkpoint restore verified in a REAL
@@ -428,6 +503,25 @@ suites; an unavailable backend/agent must not fail normal suites):
   URL reference acquisition with hash-verified provenance, and an honest
   finish summary — all confirmed from observable backend state while the GUI
   stayed alive and responsive.
+- Milestone 5 deterministic benchmark: the reconstruction pipeline built
+  the asymmetric three-component assembly from structured constraints and
+  passed every pre-registered threshold (per-view IoU front 0.9700 ≥ 0.97,
+  left 0.9718 ≥ 0.97, right 0.9718 ≥ 0.95, worst-view rule enforced; all
+  landmarks at distance 0; dimension/bbox errors 0; closed single-component
+  manifolds), recovering seeded deviations through three measured
+  corrections in 87 operations. The independent evaluator judged the final
+  scene against the hidden ground truth (IoU 1.0000, all checks pass) with
+  identical results across two runs.
+- Milestone 5 live integration: the real Pi CLI (RPC mode) with the real
+  extension and the user's configured local model completed the
+  measurement-driven reconstruction inside a real interactive Blender GUI
+  from a task brief + fixture alone (the model planned its own 114-event
+  workflow: reference registration with verbatim calibration, lofting from
+  derived profiles, per-view union comparison, landmark + topology checks,
+  checkpoint, honest finish). The ground truth was never exposed (verified
+  from durable history), the final scene passed the independent evaluator,
+  and the model's report contained measured numbers only — including an
+  honest caveat that the front-view IoU cleared its threshold by 1.8e-5.
 - The backend transport was verified in real Blender: hello negotiation with
   capabilities, real mesh creation through `tools.invoke`, destructive
   operations gated on `awaiting_approval` and executed after an explicit
@@ -519,20 +613,38 @@ suites; an unavailable backend/agent must not fail normal suites):
 - The head-base demonstration verifies geometry and topology, not likeness:
   the lofted profile stack is a stylized blockout, and "looks like a head"
   remains a human/vision judgment (the demo says so in its report).
+- **Benchmark scope**: the M5 benchmark is a hard-surface, measurement-
+  complete assembly (every dimension is supplied or derived in the fixture).
+  It demonstrates the measurement→correct→verify→accept workflow and its
+  guards (hidden ground truth, pre-registered thresholds, independent
+  evaluation, repeatability); it is not evidence about reconstructing
+  objects whose measurements are unknown or whose references are
+  perspective artwork.
+- **Front-view IoU margin**: the benchmark's front-view threshold (0.97)
+  is cleared by exact geometry by only ~1.8e-5, because the residual
+  between mesh rasterization and the rendered reference (≈2–3% edge effect)
+  sits close to the threshold. The thresholds were pre-registered and are
+  never lowered; a future benchmark iteration should widen the margin by
+  design (higher resolution or looser per-view thresholds fixed before any
+  run), not by post-hoc adjustment.
 - Single-scene projects; one backend instance per Blender process.
 - PDF support requires PyMuPDF, which is not a bundled dependency; without
   it the document handlers fail with a clear, actionable message.
 
 ## Next milestone (proposed)
 
-1. Richer sculpt vocabulary: crease/carve with controlled falloff,
+1. Reconstruction under measurement uncertainty: references without exact
+   calibration (scale uncertainty bands), landmark-ambiguous views, and
+   honest "unknown" reporting instead of fabricated precision.
+2. richer sculpt vocabulary: crease/carve with controlled falloff,
    proportional landmark protection, mirrored deformation.
-2. Hard-surface construction set: parametric extrusion/inset workflows
+3. Hard-surface construction set: parametric extrusion/inset workflows
    built on the Milestone-2 region-editing operations.
-3. Correction-loop automation driven by plan criteria rather than
-   hand-written demos.
-4. Vision-assisted reference evaluation against real (non-orthographic)
+4. Correction-loop automation driven by plan criteria and measured
+   discrepancy across whole projects (extending the M5 bounded-refinement
+   pattern beyond single benchmark fixtures).
+5. Vision-assisted reference evaluation against real (non-orthographic)
    artwork, with explicit uncertainty reporting — executed by the external
    agent's own vision capability, never fabricated inside the backend.
-5. Additional adapters beyond Pi (the protocol and adapter contract are
+6. Additional adapters beyond Pi (the protocol and adapter contract are
    deliberately agent-agnostic).

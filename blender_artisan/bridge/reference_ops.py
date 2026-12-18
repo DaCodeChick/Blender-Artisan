@@ -21,6 +21,7 @@ owns it.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from typing import Any, Dict, List, Optional, Tuple
@@ -366,6 +367,19 @@ def _op_landmark_check(ctx: BlenderContext, p: dict) -> dict:
     overrides: Dict[str, List[float]] = dict(p.get("overrides") or {})
 
     def _nearest_distance(obj, world):
+        # M5: surface distance, not vertex distance — center-of-face
+        # landmarks (e.g. the centre of a cap) have no vertex at their
+        # position, and vertex-only verification reports false violations.
+        # closest_point_on_mesh measures distance to the actual surface;
+        # the vertex scan remains the fallback for contexts without it.
+        try:
+            hit = obj.closest_point_on_mesh(world)
+            if hit and hit[0]:
+                loc = hit[1]
+                return math.sqrt(sum((loc[k] - world[k]) ** 2
+                                     for k in range(3)))
+        except (AttributeError, RuntimeError, TypeError):
+            pass
         positions, _ = _obj_world_geometry(obj)
         best = None
         for i in range(len(positions) // 3):
@@ -374,6 +388,16 @@ def _op_landmark_check(ctx: BlenderContext, p: dict) -> dict:
             if best is None or d < best:
                 best = d
         return best ** 0.5
+
+    def _applies_to(lm, obj) -> bool:
+        # M5: a landmark carrying a component field is verified against
+        # that component only. "A/B interface" landmarks apply to A (the
+        # first named component); an empty component applies to any object.
+        comp = (lm.get("component") or "").strip()
+        if not comp or obj is None:
+            return True
+        first = comp.split("/")[0].strip()
+        return first == obj.name
 
     # verification pass (also decides which stored positions constraints
     # may rely on: a user landmark whose position no longer exists on the
@@ -395,14 +419,25 @@ def _op_landmark_check(ctx: BlenderContext, p: dict) -> dict:
                 constraint_positions.setdefault(lm["name"],
                                                list(lm["world"]))
         elif obj is not None and lm.get("world"):
-            dist = _nearest_distance(obj, lm["world"])
-            ok = dist <= lm["tolerance"]
-            entry["status"] = "verified" if ok else "violated"
-            entry["distance"] = round(dist, 6)
-            if ok:
-                constraint_positions[lm["name"]] = list(lm["world"])
+            if not _applies_to(lm, obj):
+                # M5: belongs to another component — not a violation here;
+                # constraints may still rely on its stored position, and the
+                # per-component verification signal stays honest.
+                entry["status"] = "not_applicable"
+                entry["note"] = (
+                    f"landmark belongs to {lm.get('component')!r}, not "
+                    f"{obj.name!r}")
+                constraint_positions.setdefault(lm["name"],
+                                               list(lm["world"]))
             else:
-                constraint_positions[lm["name"]] = None
+                dist = _nearest_distance(obj, lm["world"])
+                ok = dist <= lm["tolerance"]
+                entry["status"] = "verified" if ok else "violated"
+                entry["distance"] = round(dist, 6)
+                if ok:
+                    constraint_positions[lm["name"]] = list(lm["world"])
+                else:
+                    constraint_positions[lm["name"]] = None
         elif lm.get("world"):
             entry["status"] = "unverified"
             constraint_positions[lm["name"]] = list(lm["world"])
@@ -417,8 +452,13 @@ def _op_landmark_check(ctx: BlenderContext, p: dict) -> dict:
                                              constraint_positions)
     passed = bool(results) and all(r["passed"] for r in results
                                    if r["severity"] == "mandatory")
-    return {"results": results, "verification": verification,
-            "passed": passed}
+    out = {"results": results, "verification": verification,
+           "passed": passed}
+    if obj is None:
+        out["verification_note"] = (
+            "no object supplied: landmark positions are unverified; "
+            "constraints were evaluated against stored positions only")
+    return out
 
 
 def _op_silhouette_extract(ctx: BlenderContext, p: dict) -> dict:
@@ -484,9 +524,26 @@ def _op_silhouette_project(ctx: BlenderContext, p: dict) -> dict:
 
 def _op_silhouette_compare(ctx: BlenderContext, p: dict) -> dict:
     rid = p.get("reference_id", "")
-    obj = bpy.data.objects.get(p.get("object", ""))
-    if obj is None or obj.type != "MESH":
-        raise PreconditionsError(f"object {p.get('object')!r} is not a mesh")
+    # M5 C2/C4: assembly comparison — `objects` projects the UNION of
+    # several meshes against one reference (additive; `object` stays valid
+    # for single-mesh comparison). A single projection of one component
+    # cannot measure an assembly's silhouette agreement.
+    obj_names = p.get("objects") or []
+    if obj_names:
+        if not isinstance(obj_names, list) or not obj_names:
+            raise PreconditionsError("objects must be a non-empty list")
+        objs = []
+        for n in obj_names:
+            o = bpy.data.objects.get(n)
+            if o is None or o.type != "MESH":
+                raise PreconditionsError(f"object {n!r} is not a mesh")
+            objs.append(o)
+        obj = objs[0]
+    else:
+        obj = bpy.data.objects.get(p.get("object", ""))
+        if obj is None or obj.type != "MESH":
+            raise PreconditionsError(f"object {p.get('object')!r} is not a mesh")
+        objs = [obj]
     spec, ref_mask, w, h, method = _ref_mask(
         ctx, rid, p.get("background_rgb"),
         float(p.get("alpha_threshold", 0.5)))
@@ -503,27 +560,36 @@ def _op_silhouette_compare(ctx: BlenderContext, p: dict) -> dict:
         # requires a real calibration, never a synthetic one)
         calib = {"projection": "orthographic", "u_axis": list(u),
                  "d_axis": list(d)}
-    positions, faces = _obj_world_geometry(obj)
-    model_mask = sil_engine.project_mesh_silhouette(
-        positions, faces, projection="orthographic",
-        resolution=min(w, h), calib=calib,
-        margin=float(p.get("margin", 0.08)))
-    if (w, h) != (min(w, h), min(w, h)):
+    res_proj = min(w, h)
+    model_mask = bytearray(res_proj * res_proj)
+    for o in objs:
+        positions, faces = _obj_world_geometry(o)
+        m = sil_engine.project_mesh_silhouette(
+            positions, faces, projection="orthographic",
+            resolution=res_proj, calib=calib,
+            margin=float(p.get("margin", 0.08)))
+        if len(objs) == 1:
+            model_mask = m
+        else:
+            for i, v in enumerate(m):
+                if v:
+                    model_mask[i] = 1
+    if (w, h) != (res_proj, res_proj):
         # resample model mask to reference resolution (nearest)
-        res = min(w, h)
         out = bytearray(w * h)
         for y in range(h):
             for x in range(w):
-                sx = min(x * res // w, res - 1)
-                sy = min(y * res // h, res - 1)
-                out[y * w + x] = model_mask[sy * res + sx]
+                sx = min(x * res_proj // w, res_proj - 1)
+                sy = min(y * res_proj // h, res_proj - 1)
+                out[y * w + x] = model_mask[sy * res_proj + sx]
         model_mask = out
     normalized = bool(p.get("normalized", True))
     res = sil_engine.compare_silhouettes(ref_mask, model_mask, w, h,
                                          normalized=normalized)
     diff = res.pop("diff_rgba")
     os.makedirs(os.path.join(ctx.project_dir, _MASK_DIR), exist_ok=True)
-    diff_rel = os.path.join(_MASK_DIR, f"{rid}_{obj.name}_{role}_diff.png")
+    tag = "_".join(o.name for o in objs) if len(objs) > 1 else obj.name
+    diff_rel = os.path.join(_MASK_DIR, f"{rid}_{tag}_{role}_diff.png")
     diff_path = os.path.join(ctx.project_dir, diff_rel)
     _save_rgba(diff_path, w, h, diff)
     result = {
@@ -543,6 +609,9 @@ def _op_silhouette_compare(ctx: BlenderContext, p: dict) -> dict:
                          "single projection cannot uniquely determine a "
                          "3D model"),
     }
+    if len(objs) > 1:
+        result["objects"] = [o.name for o in objs]
+        result["comparison"] = "union_projection"
     if spec.projection != "orthographic":
         result["warning"] = (
             f"reference projection is {spec.projection!r}: comparison is "
@@ -806,7 +875,14 @@ def register_reference_ops(reg: OperationRegistry) -> None:
                     "not prove 3D correctness.",
         params=ParamGroup([
             ParamSpec(name="reference_id", type="string", required=True),
-            ParamSpec(name="object", type="string", required=True),
+            ParamSpec(name="object", type="string",
+                      description="Single mesh to project (or use "
+                                  "`objects` for a union)."),
+            ParamSpec(name="objects", type="array",
+                      items=ParamSpec(name="n", type="string"),
+                      description="M5: union projection of several meshes "
+                                  "against one reference (assembly "
+                                  "comparison). Overrides `object`."),
             ParamSpec(name="role", type="enum",
                       enum=["front", "back", "left", "right", "top",
                             "bottom"], default="front"),
