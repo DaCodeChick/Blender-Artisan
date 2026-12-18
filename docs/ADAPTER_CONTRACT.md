@@ -24,8 +24,17 @@ the scene.
    are the adapter's budget decision; the backend never extends them.
 6. **Report disconnection.** A failed `hello`/`rpc` means the backend is
    unreachable: surface it, stop claiming modeling capability, and do not retry
-   blindly.
-7. **Own the conversation.** `finish` records backend completion only. Deciding
+   blindly. `hello`/`backend.status` carry a `generation` id that changes on
+   every backend (re)start: if it changes, the backend you talked to is gone;
+   stale request ids from the previous generation are not replayed, and any
+   restore interrupted by the restart is recorded `indeterminate` (query
+   `checkpoint action=restore_status`) — never assume its outcome.
+7. **Treat restore outcomes as durable facts.** `checkpoint restore` returns
+   a `transaction_id`; the backend verifies the rolled-back scene before
+   reporting `verified` and saves an emergency pre-restore checkpoint first.
+   On transport failure mid-restore, query `restore_status` instead of
+   retrying or assuming.
+8. **Own the conversation.** `finish` records backend completion only. Deciding
    when the task is conversationaly complete is the adapter's judgment.
 
 ## The Pi adapter (reference implementation)

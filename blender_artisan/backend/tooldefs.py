@@ -122,14 +122,18 @@ CHECKPOINT_TOOL = {
         "description": (
             "Manage scene checkpoints. action='save' captures the current scene state "
             "(do this before risky operations); action='list' enumerates checkpoints; "
-            "action='restore' rolls back to a checkpoint (destructive, needs approval)."
+            "action='restore' rolls back to a checkpoint (destructive, needs approval; "
+            "an emergency pre-restore checkpoint is taken first and the result carries "
+            "a transaction_id); action='restore_status' reports the durable outcome of "
+            "restore transactions (pass transaction_id for one, omit for all)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["save", "list", "restore"]},
+                "action": {"type": "string", "enum": ["save", "list", "restore", "restore_status"]},
                 "label": {"type": "string", "description": "Label when saving."},
                 "checkpoint_id": {"type": "string", "description": "Checkpoint to restore."},
+                "transaction_id": {"type": "string", "description": "Restore transaction to query (restore_status)."},
             },
             "required": ["action"],
         },

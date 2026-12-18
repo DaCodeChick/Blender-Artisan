@@ -11,6 +11,7 @@ import math
 import os
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -19,8 +20,10 @@ import bmesh
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Vector
 
-from ..core.errors import ArtisanError, ExecutionError, PreconditionsError
+from ..core.errors import (ArtisanError, ExecutionError, PreconditionsError,
+                           as_error_dict)
 from ..core.project import ProjectState
+from ..core.restore import RestoreStore
 from ..core.registry import OperationRegistry
 from ..engine import imaging
 from ..engine import metrics as gm
@@ -578,6 +581,7 @@ class RenderService:
 class CheckpointService:
     def __init__(self, project: ProjectState, project_dir: str):
         self.project = project
+        self.project_dir = project_dir
         self.checkpoints_dir = os.path.join(project_dir, "checkpoints")
         self.original_saved = False
 
@@ -600,7 +604,11 @@ class CheckpointService:
 
     def save(self, label: str) -> dict:
         self._ensure_dirs()
-        cp_id = f"cp_{time.strftime('%Y%m%d_%H%M%S')}"
+        # unique suffix: second-granularity timestamps collide when two saves
+        # land in the same second (e.g. base + emergency pre-restore), which
+        # would silently overwrite the earlier checkpoint file
+        cp_id = (f"cp_{time.strftime('%Y%m%d_%H%M%S')}"
+                 f"_{uuid.uuid4().hex[:8]}")
         path = os.path.join(self.checkpoints_dir, f"{cp_id}.blend")
         bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
         record = self.project.add_checkpoint(label, path, note=f"objects={len(bpy.data.objects)}")
@@ -614,17 +622,215 @@ class CheckpointService:
             for cp in self.project.checkpoints
         ]}
 
-    def restore(self, checkpoint_id: str) -> dict:
+    def restore(self, checkpoint_id: str, request_id: Optional[str] = None,
+                client: Optional[str] = None) -> dict:
+        """Restore the scene to a checkpoint (M4.2 safe-restore architecture).
+
+        Mechanism: in-process APPEND restore via ``bpy.data.libraries.load``.
+        The previous implementation called ``bpy.ops.wm.open_mainfile``
+        synchronously inside the backend's timer pump; that discards the
+        running session (and the Python frame executing the timer) from
+        inside the event loop, which silently kills a live GUI process.
+        The append path performs a controlled data-level transition instead:
+        the transport, timer pump, approvals, and listener all survive, and
+        the terminal outcome is published in-band over the protocol.
+
+        Transaction lifecycle (durable record in ``core.restore``):
+        requested -> accepted -> transitioning -> verified | failed.
+        A pre-restore emergency checkpoint protects the current scene, so a
+        failed or interrupted restore never destroys user work without a
+        rollback path. Success is only reported after the restored scene is
+        verified (object inventory + geometry presence); it is never inferred
+        from transport-level facts.
+        """
         cp = self.project.get_checkpoint(checkpoint_id)
         if cp is None:
             raise PreconditionsError(f"Checkpoint {checkpoint_id!r} not found",
                                      known=[c["id"] for c in self.project.checkpoints])
-        if not os.path.exists(cp["blend_path"]):
-            raise PreconditionsError(f"Checkpoint file missing: {cp['blend_path']}")
-        self.project.new_revision(label=f"restored:{cp['label']}", parent=None)
-        bpy.ops.wm.open_mainfile(filepath=cp["blend_path"])
-        self.project.save()
-        return {"restored": cp["id"], "label": cp["label"], "path": cp["blend_path"]}
+        blend_path = self._safe_checkpoint_path(cp["blend_path"])
+        store = RestoreStore(self.project_dir)
+        generation = self._backend_generation()
+        txn = store.create(cp["id"], cp["label"], blend_path,
+                           request_id=request_id, client=client,
+                           generation=generation)
+        # approval was granted by the transport before this ran; record it
+        store.set_state(txn, "accepted")
+        try:
+            # 1. safety net: checkpoint the CURRENT scene before touching it
+            pre = self.save(f"pre_restore_{cp['label']}")
+            txn.emergency_checkpoint_id = pre["id"]
+            txn.before_manifest = self._scene_manifest()
+            store.save(txn)
+            # 2. transition: clear the scene, append the checkpoint's objects
+            store.set_state(txn, "transitioning")
+            names = self._file_object_names(blend_path)
+            self._clear_scene_objects()
+            self._append_objects(blend_path, names)
+            bpy.context.view_layer.update()
+            # 3. verify the restored state before claiming success
+            txn.after_manifest = self._scene_manifest()
+            self._verify_restore(cp["id"], names, txn)
+            # 4. durable record + project history, only after verification
+            store.set_state(txn, "verified",
+                            note=f"restored {len(names)} object(s) "
+                                 f"and verified the scene state")
+            revision = self.project.new_revision(
+                label=f"restored:{cp['label']}")
+            from ..core.project import OpRecord
+            self.project.record_op(OpRecord(
+                operation="checkpoint.restore",
+                params={"checkpoint_id": cp["id"], "label": cp["label"],
+                        "transaction_id": txn.id},
+                ok=True, revision=revision))
+            self.project.save()
+            return {"restored": cp["id"], "label": cp["label"],
+                    "path": blend_path, "transaction_id": txn.id,
+                    "state": txn.state,
+                    "emergency_checkpoint_id": txn.emergency_checkpoint_id,
+                    "objects_restored": len(names),
+                    "revision": revision,
+                    "note": "In-process append restore; the backend session, "
+                            "transport, and approvals survived the "
+                            "transition. Emergency pre-restore checkpoint: "
+                            f"{txn.emergency_checkpoint_id}."}
+        except Exception as exc:  # noqa: BLE001 — record honestly, re-raise
+            store.set_state(txn, "failed",
+                            note="restore transition failed; scene state is "
+                                 "reported by the error, not assumed")
+            txn.error = as_error_dict(exc)
+            store.save(txn)
+            raise
+
+    def restore_status(self, transaction_id: Optional[str] = None) -> dict:
+        """Durable restore-transaction status (reconciliation path)."""
+        store = RestoreStore(self.project_dir)
+        data = store.status(transaction_id)
+        data["states"] = {
+            "terminal": ["verified", "failed", "cancelled", "indeterminate"],
+            "non_terminal": ["requested", "awaiting_approval", "accepted",
+                             "transitioning"],
+            "note": "An 'indeterminate' transaction means the process died "
+                    "mid-restore; the outcome was NOT retried and must not "
+                    "be assumed successful. Inspect the scene or restore "
+                    "from the emergency checkpoint.",
+        }
+        return data
+
+    # -- restore helpers (main thread only) -----------------------------------
+
+    def _safe_checkpoint_path(self, blend_path: str) -> str:
+        """Resolve a checkpoint path and refuse anything outside the managed
+        checkpoint directory (no traversal, no substitution)."""
+        if not blend_path:
+            raise PreconditionsError("Checkpoint has no blend_path")
+        real_root = os.path.realpath(self.checkpoints_dir)
+        real = os.path.realpath(blend_path)
+        if real != os.path.join(real_root, os.path.basename(real)):
+            raise PreconditionsError(
+                "Checkpoint path escapes the managed checkpoint directory",
+                path=blend_path)
+        if not os.path.exists(real):
+            raise PreconditionsError(f"Checkpoint file missing: {blend_path}")
+        if not real.endswith(".blend"):
+            raise PreconditionsError(
+                "Checkpoint file is not a .blend file", path=blend_path)
+        return real
+
+    @staticmethod
+    def _backend_generation() -> Optional[str]:
+        try:
+            from ..backend import transport as backend_transport
+            t = backend_transport.get_transport()
+            return getattr(t, "generation", None)
+        except Exception:  # noqa: BLE001 — generation is diagnostic only
+            return None
+
+    @staticmethod
+    def _file_object_names(blend_path: str) -> List[str]:
+        """Read-only inventory of the checkpoint file's objects."""
+        with bpy.data.libraries.load(blend_path, link=False) as (src, _dst):
+            return [n for n in src.objects if n]
+
+    @staticmethod
+    def _clear_scene_objects() -> None:
+        for obj in list(bpy.data.objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+    @staticmethod
+    def _append_objects(blend_path: str, names: List[str]) -> None:
+        """Append the checkpoint's objects and link them into the scene.
+
+        NOTE: ``dst.objects = names`` resolves the names to datablocks, but
+        the destination collection's contents are only valid while the
+        library context is open; names must be passed as a COPY (the RNA
+        assignment mutates the list in place) and datablocks re-resolved by
+        name afterwards — verified empirically on Blender 5.3.1.
+        """
+        with bpy.data.libraries.load(blend_path, link=False) as (src, dst):
+            dst.objects = list(names)
+        scene = bpy.context.scene
+        missing: List[str] = []
+        for name in names:
+            obj = bpy.data.objects.get(name)
+            if obj is None:
+                missing.append(name)
+                continue
+            if obj.name not in scene.objects:
+                scene.collection.objects.link(obj)
+        if missing:
+            raise ExecutionError(
+                "Checkpoint objects could not be resolved after append",
+                missing=missing)
+
+    def _scene_manifest(self) -> dict:
+        objects = {}
+        for obj in bpy.data.objects:
+            entry = {"type": obj.type,
+                     "location": [round(float(c), 4) for c in obj.location]}
+            if obj.type == "MESH" and obj.data is not None:
+                entry["vertices"] = len(obj.data.vertices)
+                entry["faces"] = len(obj.data.polygons)
+            objects[obj.name] = entry
+        return {"objects": objects, "count": len(objects)}
+
+    @staticmethod
+    def _verify_restore(checkpoint_id: str, names: List[str],
+                        txn) -> None:
+        """Verify the post-restore scene before success is claimed.
+
+        Checks: every checkpoint object is present in the scene with geometry
+        (meshes have vertices), and no objects outside the checkpoint
+        survived the transition (exact-rollback requirement).
+        """
+        scene_names = {o.name for o in bpy.context.scene.objects}
+        missing = sorted(set(names) - scene_names)
+        if missing:
+            raise ExecutionError(
+                "Restore verification failed: checkpoint objects missing "
+                "from the scene",
+                checkpoint_id=checkpoint_id, missing=missing,
+                transaction_id=txn.id)
+        empty_meshes = []
+        for name in names:
+            obj = bpy.data.objects.get(name)
+            if obj is not None and obj.type == "MESH" and obj.data is not None:
+                if len(obj.data.vertices) == 0:
+                    empty_meshes.append(name)
+        if empty_meshes:
+            raise ExecutionError(
+                "Restore verification failed: appended meshes have no "
+                "geometry",
+                checkpoint_id=checkpoint_id, empty_meshes=empty_meshes,
+                transaction_id=txn.id)
+        extras = sorted(scene_names - set(names))
+        if extras:
+            # objects outside the checkpoint survived the transition — the
+            # scene is not an exact rollback; report, do not claim verified
+            raise ExecutionError(
+                "Restore verification failed: scene contains objects not in "
+                "the checkpoint",
+                checkpoint_id=checkpoint_id, extras=extras,
+                transaction_id=txn.id)
 
 
 # ---------------------------------------------------------------------------

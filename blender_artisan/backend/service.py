@@ -46,15 +46,20 @@ class ModelingService:
 
     # -- dispatch ------------------------------------------------------------
 
-    def invoke(self, tool: str, arguments: dict) -> dict:
+    def invoke(self, tool: str, arguments: dict,
+               meta: Optional[dict] = None) -> dict:
         """Structured tool result with project history recording.
 
         Same result shapes the native session produced in M1-M3.1, so external
         agents and existing documentation stay valid. Mutating tools are
         recorded in the project history (best-effort) so the backend leaves an
         observable audit trail independent of any external agent's transcript.
+
+        ``meta`` carries transport-level context (request_id, client) for
+        durable records such as restore transactions; it never changes tool
+        semantics.
         """
-        result = self._invoke_dispatch(tool, arguments)
+        result = self._invoke_dispatch(tool, arguments, meta or {})
         self._record_invoke(tool, arguments, result)
         return result
 
@@ -77,7 +82,9 @@ class ModelingService:
         except Exception:  # noqa: BLE001 — recording never fails a call
             pass
 
-    def _invoke_dispatch(self, tool: str, arguments: dict) -> dict:
+    def _invoke_dispatch(self, tool: str, arguments: dict,
+                         meta: Optional[dict] = None) -> dict:
+        meta = meta or {}
         if tool == "discover":
             return {"ok": True, "operation": "discover", "data": {
                 "namespaces": self.registry.namespaces(),
@@ -125,7 +132,7 @@ class ModelingService:
         if tool == "evaluate":
             return self._evaluate(arguments)
         if tool == "checkpoint":
-            return self._checkpoint(arguments)
+            return self._checkpoint(arguments, meta)
         if tool == "finish":
             return self._finish(arguments)
         from ..core.errors import as_error_dict
@@ -176,7 +183,9 @@ class ModelingService:
             return {"ok": False, "operation": "evaluate",
                     "error": as_error_dict(exc)}
 
-    def _checkpoint(self, arguments: dict) -> dict:
+    def _checkpoint(self, arguments: dict,
+                    meta: Optional[dict] = None) -> dict:
+        meta = meta or {}
         action = arguments.get("action")
         try:
             if action == "save":
@@ -184,7 +193,13 @@ class ModelingService:
             elif action == "list":
                 data = self.ctx.checkpoints.list()
             elif action == "restore":
-                data = self.ctx.checkpoints.restore(arguments["checkpoint_id"])
+                data = self.ctx.checkpoints.restore(
+                    arguments["checkpoint_id"],
+                    request_id=meta.get("request_id"),
+                    client=meta.get("client"))
+            elif action == "restore_status":
+                data = self.ctx.checkpoints.restore_status(
+                    arguments.get("transaction_id"))
             else:
                 raise ValueError(f"unknown checkpoint action {action!r}")
             return {"ok": True, "operation": "checkpoint", "data": data}

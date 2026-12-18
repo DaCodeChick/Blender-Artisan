@@ -87,6 +87,34 @@ queue state (see table). Cancellation of a running operation is cooperative:
 the backend completes the current main-thread job, reports honestly, and
 refuses further work for that request.
 
+## Safe checkpoint restore (M4.2)
+
+`checkpoint restore` is an in-process **append** transition
+(`bpy.data.libraries.load`), not a session reload: the backend transport,
+timer pump, approvals, and listener survive the transition, and the terminal
+outcome is published in-band. The previous synchronous
+`bpy.ops.wm.open_mainfile` implementation is removed — it discarded the
+running session (and the timer's Python frame) from inside the GUI event
+loop and silently killed live GUI processes.
+
+Every restore attempt writes a durable transaction record under
+`<project_dir>/restores/` with explicit states:
+`requested -> accepted -> transitioning -> verified | failed`, plus
+`cancelled` (before execution) and `indeterminate` (process died
+mid-transition; reconciled on startup, never retried, never assumed
+successful). Before the transition, an emergency pre-restore checkpoint of
+the current scene is saved, so user work always has a rollback path. Success
+(`verified`) is only reported after the restored scene is checked (object
+inventory matches the checkpoint, geometry present, no leftovers) — never
+inferred from transport-level facts. `checkpoint` with
+`action=restore_status` (optionally `transaction_id`) queries the durable
+records.
+
+`hello` and `backend.status` carry a `generation` id that changes on every
+backend (re)start, so agents can detect that a restarted backend is not the
+one they previously talked to. Stale request ids from a previous generation
+are not replayed; reconciliation state is readable via `restore_status`.
+
 ## Progress events
 
 `events.poll` returns a bounded ring (512) of events with monotonic `seq`:

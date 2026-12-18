@@ -25,6 +25,7 @@ import queue
 import secrets
 import threading
 import time
+import uuid
 from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
@@ -83,6 +84,9 @@ class BackendTransport:
         self._token_path = ""
         self._stop_requested = False
         self._timer_registered = False
+        # Process generation: changes on every backend (re)start so agents
+        # can detect that a restarted backend is not the one they talked to.
+        self.generation = uuid.uuid4().hex[:12]
         self.started_at = 0.0
         self.port = 0
 
@@ -221,6 +225,7 @@ class BackendTransport:
                     "server_version": SERVER_VERSION,
                     "capabilities": list(CAPABILITIES),
                     "registry_revision": self.service.registry.revision,
+                    "generation": self.generation,
                     "client": params.get("client", env["client"]),
                 }, revision=self.service.registry.revision)
         if method == "backend.status":
@@ -236,6 +241,7 @@ class BackendTransport:
                 "queue_depth": self._queue.qsize(),
                 "job_states": states,
                 "pending_approvals": len(self._approvals),
+                "generation": self.generation,
                 "connected_clients": sorted({j.client for j in
                                               self._jobs.values()}),
                 "uptime_s": round(time.monotonic() - self.started_at, 2)
@@ -461,7 +467,8 @@ class BackendTransport:
         self._push("request_started",
                    {"request_id": job.request_id, "tool": job.tool})
         try:
-            result = self.service.invoke(job.tool, job.arguments)
+            result = self.service.invoke(job.tool, job.arguments, meta={
+                "request_id": job.request_id, "client": job.client})
         except Exception as exc:  # noqa: BLE001 — handler-level failure
             import traceback
             traceback.print_exc()
@@ -514,9 +521,23 @@ def create_service():
                                    RenderService, SceneService,
                                    default_project_dir)
     from ..core.project import ProjectState
+    from ..core.restore import RestoreStore
 
     prefs = addon_prefs.get_prefs()
     project_dir = prefs.project_dir or default_project_dir()
+    # M4.2 reconciliation: a restore interrupted by a process restart is
+    # recorded as indeterminate — never retried, never assumed successful.
+    reconciled = RestoreStore(project_dir).reconcile_interrupted()
+    if reconciled:
+        try:
+            from ..bridge import ui_log
+            for txn in reconciled:
+                ui_log.push(
+                    f"Restore {txn.id} (checkpoint {txn.checkpoint_id}) was "
+                    f"interrupted by a backend restart; outcome unknown, "
+                    f"not retried", "error")
+        except Exception:  # noqa: BLE001 — diagnostics never block startup
+            pass
     project = ProjectState.load(project_dir)
     scene_svc = SceneService()
     render_svc = RenderService(project_dir)

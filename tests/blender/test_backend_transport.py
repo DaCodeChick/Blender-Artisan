@@ -82,9 +82,9 @@ def main():
     # record which thread executes jobs
     original_invoke = service.invoke
 
-    def spy_invoke(tool, arguments):
+    def spy_invoke(tool, arguments, meta=None):
         THREAD_IDS.append(threading.get_ident())
-        return original_invoke(tool, arguments)
+        return original_invoke(tool, arguments, meta=meta)
 
     service.invoke = spy_invoke
     main_ident = threading.get_ident()

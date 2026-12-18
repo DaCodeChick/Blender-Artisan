@@ -223,15 +223,18 @@ export default function (pi: ExtensionAPI) {
     },
     {
       name: "artisan_checkpoint",
-      description: "checkpoint save/list/restore (restore is destructive and gated).",
+      description:
+        "checkpoint save/list/restore/restore_status (restore is destructive, gated, and records a durable transaction).",
       parameters: Type.Object({
         action: Type.Union([
           Type.Literal("save"),
           Type.Literal("list"),
           Type.Literal("restore"),
+          Type.Literal("restore_status"),
         ]),
         label: Type.Optional(Type.String()),
         checkpoint_id: Type.Optional(Type.String()),
+        transaction_id: Type.Optional(Type.String()),
       }),
       map: (a) => ({ tool: "checkpoint", args: a }),
     },

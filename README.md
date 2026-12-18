@@ -386,20 +386,48 @@ GUI verification suites (real Blender GUI window, isolated user config):
 ./tests/run_gui_tests.sh          # backend config UI, panel, diagnostics
 ./tests/run_backend_gui_tests.sh  # UI responsiveness during backend
                                   # activity, approvals, cancellation
+./tests/run_restore_gui_tests.sh  # M4.2 Gate 1: approved checkpoint restore
+                                  # in a real GUI, verified rollback,
+                                  # durable transaction, liveness
+```
+
+Headless failure/recovery and restore suites:
+
+```bash
+./tests/run_restore_tests.sh          # M4.2: 10 restore-lifecycle checks
+./tests/run_failure_recovery_tests.sh # M4.3 B6: 6 fault-injection scenarios
 ```
 
 Live external-agent verification (explicitly invoked, never in normal
 suites; an unavailable backend/agent must not fail normal suites):
 
 ```bash
-./tests/run_pi_live.sh [report-json] [timeout-seconds]
+./tests/run_pi_live.sh [report-json] [timeout-seconds]   # headless host
+./tests/run_pi_gui_live.sh [report-json] [timeout-seconds]  # M4.3 Gate 2:
+# real Pi (RPC mode) + real extension + configured local model driving a
+# REAL interactive Blender GUI; approvals via the Pi extension-UI
+# sub-protocol; observable-state verification afterwards
 ```
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 183 pure tests, all 12 + 14 + 9 + 23 + 7 + 11 headless Blender
-  integration checks, the GUI configuration suite, and the GUI backend
-  responsiveness suite pass.
+- All 193 pure tests, all 12 + 14 + 10 + 6 + 9 + 23 + 7 + 11 headless
+  Blender integration checks, the GUI configuration suite, the GUI backend
+  responsiveness suite, and the M4.2 GUI restore suite (10 checks) pass.
+- M4.2 safe restore: approved checkpoint restore verified in a REAL
+  interactive GUI process — exact scene rollback, durable transaction record
+  (`verified`), emergency pre-restore checkpoint, main-thread liveness across
+  the transition, no duplicate timers/listeners, rejection safety, clean
+  shutdown. Interrupted restores reconcile to `indeterminate` on startup and
+  are never retried or assumed successful.
+- M4.3 Gate 2: the real Pi CLI (RPC mode, real extension, configured local
+  model) drove the backend inside a real interactive Blender GUI end-to-end:
+  discovery, schema retrieval, geometry creation, mesh editing, inspection,
+  checkpoint save, post-checkpoint mutation, approved restore (verified
+  rollback), an explicit rejection through the Pi approval UI path, local +
+  URL reference acquisition with hash-verified provenance, and an honest
+  finish summary — all confirmed from observable backend state while the GUI
+  stayed alive and responsive.
 - The backend transport was verified in real Blender: hello negotiation with
   capabilities, real mesh creation through `tools.invoke`, destructive
   operations gated on `awaiting_approval` and executed after an explicit
@@ -454,24 +482,30 @@ suites; an unavailable backend/agent must not fail normal suites):
 - UI logging is centralized in `bridge/ui_log.py`: thread-safe queue on the
   producer side, main-thread flush timer writing real CollectionProperty
   items (bounded to 200 entries). Worker threads never touch bpy directly.
-- Checkpoints are real blend files; restore rolls the scene back exactly
-  (verified headlessly; see limitations for the GUI-process caveat).
+- Checkpoints are real blend files; restore is an in-process append
+  transition with a durable transaction record, an emergency pre-restore
+  checkpoint, and post-transition scene verification (verified in a real
+  GUI process — see `tests/run_restore_gui_tests.sh`).
 - Diagnostic renders (front/three-quarter/etc.) render headlessly.
 
 ### Known limitations
 
-- **`checkpoint.restore` inside a live GUI process**: restoring from a
-  background-queue job in a running GUI session silently kills Blender
-  (`wm.open_mainfile` from the main-thread pump timer is not safe in the GUI
-  event loop — verified by controlled reproduction: the same approve-restore
-  flow completes headlessly, `RESTORE_OK_HEADLESS`, while the GUI process
-  dies right after `Read blend`). Headless restore is verified; in the GUI,
-  restore should be triggered from a fresh process or the native checkpoint
-  tooling. Reported, not silently worked around.
-- The live Pi verification runs headless (background Blender host + Pi CLI);
-  a live *GUI* Blender driven by an external agent has not been exercised
-  end-to-end here, though the GUI backend suite covers transport,
-  approvals, cancellation, and UI responsiveness in a real GUI window.
+- **Restore fidelity boundary**: the append mechanism restores objects and
+  their datablocks exactly (names, transforms, meshes), but it is a data-level
+  transition, not a session reload: window/screen layout, undo history, and
+  some non-object session state are not part of a checkpoint. The emergency
+  pre-restore checkpoint protects the pre-restore scene.
+- **Interrupted restores are indeterminate, never auto-retried**: if the
+  process dies mid-transition, the transaction record is reconciled to
+  `indeterminate` on the next backend start and surfaced in diagnostics.
+  Inspect the scene or restore from the emergency checkpoint; do not assume
+  the outcome either way.
+- The live Pi verification runs headless (background Blender host + Pi CLI)
+  via `tests/run_pi_live.sh`; the M4.3 acceptance run
+  (`tests/run_pi_gui_live.sh`) additionally drives a REAL interactive GUI
+  Blender through the real Pi CLI in RPC mode, with approvals answered over
+  the Pi extension-UI sub-protocol and observable-state verification
+  afterwards.
 - Reference images are managed, calibrated, and compared, but there is no
   AI image generation/enhancement and no semantic feature recognition:
   references are ingested as provided and compared mechanically.

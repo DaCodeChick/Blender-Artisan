@@ -81,11 +81,14 @@ def main():
             assert save["state"] == "completed", save
             listing = c.call_tool("checkpoint", {"action": "list"})
             ck_id = listing["result"]["data"]["checkpoints"][0]["id"]
-            # NOTE: approve-restore is verified HEADLESS only
-            # (tests/probe evidence: RESTORE_OK_HEADLESS). In a live GUI
-            # process, wm.open_mainfile from the pump timer silently kills
-            # Blender, so the GUI test exercises the approval mechanics with
-            # a REJECT decision (no file load) and reports the limitation.
+            # Approved-restore in a live GUI is now SAFE and verified:
+            # tests/blender/test_restore_gui.py (M4.2) drives an approved
+            # restore end-to-end in a real GUI process using the append-based
+            # mechanism (no wm.open_mainfile). The old limitation — the
+            # synchronous open_mainfile inside the pump timer killing the GUI
+            # — no longer applies. This test keeps exercising the approval
+            # mechanics with a REJECT decision (fast, no file I/O) and
+            # cancellation semantics.
             handle = transport.invoke_now({
                 "id": "gui_restore_1", "client": "gui-test",
                 "params": {"tool": "checkpoint",
