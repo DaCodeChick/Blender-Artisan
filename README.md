@@ -378,6 +378,44 @@ the deterministic expectation before accepting it.
   **measurement-driven reconstruction**, not image-to-3D: the text-only
   model never sees images and reports only tool-returned measurements.
 
+### Milestone 6: multi-view sheet interpretation and character reconstruction
+
+- **Deterministic sheet analysis** (`engine/sheet.py`, ops `sheet.analyze` /
+  `sheet.crop` / `sheet.observations` / `sheet.report_observation`):
+  background detection, foreground segmentation, run-length connected
+  components, valley splitting of touching views, view-role candidates with
+  explicit uncertainty, contour extraction (boundary trace +
+  Douglas-Peucker), wireframe line-candidate extraction (near-white cores,
+  axis runs + total-least-squares component tracing with a residual gate —
+  X-crossings are rejected, not mis-fitted), color-region and vertical color
+  band segmentation, and landmark candidates. Everything is a ranked
+  hypothesis; nothing is authoritative topology.
+- **Provenance-tracked interpretation**: the external agent or a vision
+  model submits structured interpretations via
+  `sheet.report_observation`; stored entries carry source, provenance
+  (`vision_model_proposal` / `agent_reported`), evidence class `assumed`
+  (M5 contract), optional confidence with a required basis, and pixel
+  evidence. Model-agnostic interface; vision is the agent's property.
+- **Per-reference component hierarchy**: vertical color bands (per-row
+  median foreground color — stable against thin wireframe lines) are merged
+  and labeled by position/hue heuristics with `uncertain: true` and an
+  explicit basis; never a hardcoded character template.
+- **Reconstruction reuses the existing engine** (`tests/m6_reconstruct.py`):
+  one capped `mesh.loft` object per inferred component (no second geometry
+  engine), estimated per-view calibration (declared 1.6-world-unit character
+  height; side-view mirror assumption disclosed), silhouette IoU against the
+  sheet views via the M5 comparison ops, projected-mesh-edge vs
+  wireframe-candidate agreement as a SOFT constraint, bounded coordinate-
+  descent refinement with checkpoints, per-component topology validation,
+  and a persistent uncertainty report.
+- **Live vision integration** (`tests/run_pi_m6_live.sh`): the real Pi CLI
+  (RPC) with the sheet ATTACHED as a real image; the configured VLM sees it,
+  resolves the view roles the deterministic classifier could not (front /
+  three-quarter / side / rear with stated visual evidence), records
+  component candidates, builds lofted components, and verifies topology —
+  inside a real interactive GUI Blender, verified against observable state
+  only (no scripted replay, no fabricated claims).
+
 ### Reproducible demonstration
 
 ```bash
@@ -417,7 +455,7 @@ and likeness (likeness never claimed). Exits nonzero if any invariant fails.
 Pure-python suite (no Blender needed):
 
 ```bash
-uv run pytest          # 202 tests: validation, registry, engine math
+uv run pytest          # 215 tests: validation, registry, engine math
                        # (deform/organic/metrics + selection, topology,
                        # loft, mirror, transform, render-imaging, coords,
                        # landmarks, references, silhouette projection,
@@ -457,6 +495,20 @@ Headless failure/recovery and restore suites:
 ./tests/run_failure_recovery_tests.sh # M4.3 B6: 6 fault-injection scenarios
 ./tests/run_m5_ops_tests.sh           # M5: union comparison + landmark
                                       # verification regressions: 4 checks
+./tests/run_m6_ops_tests.sh           # M6: sheet ops (analyze/crop/
+                                      # observations/provenance): 5 checks
+```
+
+Milestone 6 sheet pipeline (headless):
+
+```bash
+./tests/run_m6_sheet_probe.sh <sheet.png> [out]   # view/contour/wireframe
+                                                  # analysis + crops
+./tests/run_m6_reconstruct.sh <analysis.json> <out> <sheet.png> [labels]
+                                                  # hierarchy + lofts +
+                                                  # measured evaluation
+./tests/run_pi_m6_live.sh [report] [timeout]      # Gate 5: real Pi + VLM
+                                                  # with attached sheet
 ```
 
 Milestone 5 benchmark (deterministic, headless):
@@ -482,11 +534,15 @@ suites; an unavailable backend/agent must not fail normal suites):
 # real Pi + real extension + configured local model performing a
 # measurement-driven reconstruction in a REAL interactive GUI; hidden
 # ground truth judged by the independent evaluator afterwards
+./tests/run_pi_m6_live.sh [report-json] [timeout-seconds]  # M6 Gate 5:
+# real Pi + real extension + configured VLM with the character sheet
+# ATTACHED as a real image; vision-derived interpretations verified
+# against stored observations; no scripted replay
 ```
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 202 pure tests, all 12 + 14 + 10 + 6 + 9 + 23 + 7 + 11 + 4 headless
+- All 215 pure tests, all 12 + 14 + 10 + 6 + 9 + 23 + 7 + 11 + 4 + 5 headless
   Blender integration checks, the GUI configuration suite, the GUI backend
   responsiveness suite, and the M4.2 GUI restore suite (10 checks) pass.
 - M4.2 safe restore: approved checkpoint restore verified in a REAL
@@ -522,6 +578,24 @@ suites; an unavailable backend/agent must not fail normal suites):
   from durable history), the final scene passed the independent evaluator,
   and the model's report contained measured numbers only — including an
   honest caveat that the front-view IoU cleared its threshold by 1.8e-5.
+- Milestone 6 sheet pipeline: on the external benchmark sheet (kept outside
+  the repo, sha256 recorded in the M6 report) the deterministic analyzer
+  found 12 regions — 4 full-body views + 8 expression busts — with the side
+  view confidently classified and the other three honestly uncertain;
+  wireframe-candidate extraction was visually verified to trace the drawn
+  overlay (hat facets, cape, sleeves, sock and boot seams). The
+  reconstruction driver inferred a 10-mass component hierarchy from vertical
+  color bands, built capped closed-manifold lofts per component, refined
+  global scale by coordinate descent (front-view silhouette IoU 0.596 →
+  0.657, side 0.525), and reported edge agreement and uncertainty honestly.
+- Milestone 6 live vision integration: with the sheet attached to the RPC
+  prompt, the configured VLM resolved all four view roles from its own
+  observation (front / three-quarter / side / rear, each with stated visual
+  evidence and analyze-matching evidence bboxes), recorded component
+  candidates (horned hat, blue hair, red cape, pleated skirt, boots), built
+  two lofted components as separate closed-manifold objects, saved a
+  checkpoint, and finished with explicit unverified-estimate caveats — all
+  confirmed from observable backend state.
 - The backend transport was verified in real Blender: hello negotiation with
   capabilities, real mesh creation through `tools.invoke`, destructive
   operations gated on `awaiting_approval` and executed after an explicit
@@ -627,24 +701,39 @@ suites; an unavailable backend/agent must not fail normal suites):
   never lowered; a future benchmark iteration should widen the margin by
   design (higher resolution or looser per-view thresholds fixed before any
   run), not by post-hoc adjustment.
+- **M6 sheet scope**: the character-sheet benchmark has no ground-truth
+  mesh; silhouette IoU measures agreement with the reference image, not 3D
+  correctness, and the reconstruction is a blockout-level loft stack, not a
+  faithful character. Component semantics are position/hue heuristics with
+  `uncertain: true` (the vision channel can override them with stated
+  evidence, but nothing is promoted automatically).
+- **M6 wireframe detection is tuned for bright overlays**: the near-white
+  core threshold was benchmarked on the reference sheet against its bright
+  flat fills; other overlay styles (dark lines, colored wires) need
+  re-benchmarking or the vision channel.
+- **M6 calibration is estimated**: character height (1.6 world units) and
+  the side-view mirror axis are declared assumptions recorded in every
+  report; measurements that depend on them carry that uncertainty.
 - Single-scene projects; one backend instance per Blender process.
 - PDF support requires PyMuPDF, which is not a bundled dependency; without
   it the document handlers fail with a clear, actionable message.
 
 ## Next milestone (proposed)
 
-1. Reconstruction under measurement uncertainty: references without exact
+1. Faithful organic reconstruction: silhouette-driven proportional shaping
+   and sculpt-vocabulary refinement (the sculpt ops exist) over the M6 loft
+   blockouts, with per-component reference masks for component-level IoU
+   instead of whole-view agreement only.
+2. Adaptive wireframe extraction: derive line thresholds from image
+   statistics instead of the benchmark-tuned near-white gate, and handle
+   dark/colored overlay styles.
+3. Reconstruction under measurement uncertainty: references without exact
    calibration (scale uncertainty bands), landmark-ambiguous views, and
    honest "unknown" reporting instead of fabricated precision.
-2. richer sculpt vocabulary: crease/carve with controlled falloff,
-   proportional landmark protection, mirrored deformation.
-3. Hard-surface construction set: parametric extrusion/inset workflows
-   built on the Milestone-2 region-editing operations.
 4. Correction-loop automation driven by plan criteria and measured
-   discrepancy across whole projects (extending the M5 bounded-refinement
-   pattern beyond single benchmark fixtures).
-5. Vision-assisted reference evaluation against real (non-orthographic)
-   artwork, with explicit uncertainty reporting — executed by the external
-   agent's own vision capability, never fabricated inside the backend.
+   discrepancy across whole projects (extending the M5/M6 bounded-
+   refinement pattern beyond single fixtures).
+5. Richer sculpt vocabulary: crease/carve with controlled falloff,
+   proportional landmark protection, mirrored deformation.
 6. Additional adapters beyond Pi (the protocol and adapter contract are
    deliberately agent-agnostic).

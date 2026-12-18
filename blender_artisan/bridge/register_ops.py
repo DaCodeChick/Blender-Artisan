@@ -126,6 +126,10 @@ def register_all() -> None:
     # Milestone 4: external-agent reference acquisition (§8/§9).
     from .acquisition import register_all as register_acquisition_ops
     register_acquisition_ops(registry)
+    # Milestone 6: multi-view sheet interpretation (deterministic CV +
+    # provenance-tracked reporter observations).
+    from .sheet_ops import register_sheet_ops
+    register_sheet_ops(registry)
     global REGISTRY
     REGISTRY = registry
 
