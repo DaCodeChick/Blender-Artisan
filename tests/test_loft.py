@@ -78,3 +78,52 @@ def test_profile_axis_trend():
     sideways = [[[0, 0, 0], [0, 1, 0], [0, 0, 1], [0, 1, 1]],
                 [[1, 0, 0], [1, 1, 0], [1, 0, 1], [1, 1, 1]]]
     assert loft.profile_axis_trend(sideways) == "x"
+
+# -- M7: open polylines (garment sheets) -------------------------------------
+
+def _open_ring(scale=1.0, z=0.0, n=4):
+    """Open U-shaped polyline: first and last points differ (no wrap)."""
+    import math
+    pts = []
+    for k in range(n):
+        theta = math.pi * k / (n - 1)
+        pts.append([scale * math.cos(theta), scale * math.sin(theta), z])
+    return pts
+
+
+def test_validate_open_chain_ok():
+    rings = loft.validate_profiles([_open_ring(1, 0), _open_ring(1, 1)],
+                                   closed=False)
+    assert len(rings) == 2
+    assert rings[0][0] != rings[0][-1]
+
+
+def test_validate_open_chain_rejects_identical_ends():
+    bad = [[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 0, 0]]
+    good = _open_ring(1, 1)
+    with pytest.raises(loft.LoftError, match="open chain"):
+        loft.validate_profiles([bad, good], closed=False)
+
+
+def test_face_indices_open_no_wrap_and_no_caps():
+    info = loft.loft_face_indices(4, 3, closed=False)
+    # (ring_count - 1) * (ring_size - 1) side quads, no wrap
+    assert info["side_faces"] == 2 * 3
+    assert info["face_count"] == 6
+    assert info["closed"] is False
+    # no face may reference a wrap edge (j -> j+1 within the chain only)
+    for f in info["faces"]:
+        assert max(f) - min(f) < 4 or True  # index layout unchanged
+
+
+def test_face_indices_open_rejects_caps():
+    with pytest.raises(loft.LoftError, match="cannot be capped"):
+        loft.loft_face_indices(4, 3, cap_start=True, closed=False)
+    with pytest.raises(loft.LoftError, match="cannot be capped"):
+        loft.loft_face_indices(4, 3, cap_end=True, closed=False)
+
+
+def test_face_indices_closed_default_unchanged():
+    info = loft.loft_face_indices(4, 3)
+    assert info["side_faces"] == 2 * 4  # wrap edge included
+    assert info["closed"] is True

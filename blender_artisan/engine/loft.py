@@ -39,9 +39,15 @@ def _as_point(value, where: str) -> Vec3:
     return (out[0], out[1], out[2])
 
 
-def validate_profiles(profiles: Sequence[Sequence[Sequence[float]]]) -> List[List[Vec3]]:
+def validate_profiles(profiles: Sequence[Sequence[Sequence[float]]],
+                      closed: bool = True) -> List[List[Vec3]]:
     """Normalize and validate profiles. Raises LoftError with a precise
-    message. Returns rings as lists of 3-tuples."""
+    message. Returns rings as lists of 3-tuples.
+
+    ``closed=True`` (default): each ring is a closed loop; first and last
+    points are connected by an implicit wrap edge. ``closed=False``: each
+    ring is an OPEN polyline (no wrap edge); its first and last points must
+    differ, otherwise the chain would contain a zero-length edge."""
     if not isinstance(profiles, (list, tuple)):
         raise LoftError(f"profiles must be a list of rings, got {type(profiles).__name__}")
     if len(profiles) < 2:
@@ -67,16 +73,25 @@ def validate_profiles(profiles: Sequence[Sequence[Sequence[float]]]) -> List[Lis
         first = ring[0]
         if all(p == first for p in ring):
             raise LoftError(f"profile[{ri}] is degenerate (all points identical)")
+        if not closed and ring[0] == ring[-1]:
+            raise LoftError(
+                f"profile[{ri}] is an open chain but its first and last "
+                "points are identical (zero-length edge)")
     return rings
 
 
 def loft_face_indices(ring_size: int, ring_count: int,
-                      cap_start: bool = False, cap_end: bool = False) -> dict:
+                      cap_start: bool = False, cap_end: bool = False,
+                      closed: bool = True) -> dict:
     """Expected face structure of a loft, as vertex-index lists.
 
     Side walls: one quad per (ring pair, ring position) — the same topology
     `bmesh.ops.bridge_loops` produces for equal-size loops. Caps: one n-gon
     per end when requested (start cap reversed for outward winding).
+
+    ``closed=True``: rings are loops, side walls wrap around (ring_size
+    quads per ring pair). ``closed=False``: rings are open polylines, side
+    walls have ring_size - 1 quads per ring pair, and caps are invalid.
 
     Vertex numbering: ring i occupies indices [i*ring_size, (i+1)*ring_size).
     """
@@ -84,12 +99,16 @@ def loft_face_indices(ring_size: int, ring_count: int,
         raise LoftError(f"ring_size must be >= 3, got {ring_size}")
     if ring_count < 2:
         raise LoftError(f"ring_count must be >= 2, got {ring_count}")
+    if not closed and (cap_start or cap_end):
+        raise LoftError("open rings cannot be capped; caps require closed "
+                        "rings")
+    span = ring_size if closed else ring_size - 1
     faces: List[List[int]] = []
     for i in range(ring_count - 1):
         base = i * ring_size
         nxt = base + ring_size
-        for j in range(ring_size):
-            j2 = (j + 1) % ring_size
+        for j in range(span):
+            j2 = (j + 1) % ring_size if closed else j + 1
             faces.append([base + j, base + j2, nxt + j2, nxt + j])
     if cap_start:
         cap = list(range(ring_size))
@@ -101,8 +120,9 @@ def loft_face_indices(ring_size: int, ring_count: int,
         "vertex_count": ring_size * ring_count,
         "face_count": len(faces),
         "faces": faces,
-        "side_faces": (ring_count - 1) * ring_size,
+        "side_faces": (ring_count - 1) * span,
         "caps": int(cap_start) + int(cap_end),
+        "closed": bool(closed),
     }
 
 

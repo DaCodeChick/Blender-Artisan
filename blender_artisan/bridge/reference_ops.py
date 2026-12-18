@@ -21,6 +21,7 @@ owns it.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import shutil
@@ -560,13 +561,19 @@ def _op_silhouette_compare(ctx: BlenderContext, p: dict) -> dict:
         # requires a real calibration, never a synthetic one)
         calib = {"projection": "orthographic", "u_axis": list(u),
                  "d_axis": list(d)}
-    res_proj = min(w, h)
-    model_mask = bytearray(res_proj * res_proj)
+    # M7 metric-validation fix: project in the reference's TRUE (w, h)
+    # pixel frame. The historical square min(w, h) buffer truncated any
+    # content below the buffer height on non-square references (verified
+    # by probe: a slab at 602-688px of a 309x688 reference vanished at
+    # res=309 and landed correctly at res=688), and the resample then
+    # stretched the survivors. Square references are unaffected
+    # (min(w, h) == w == h), so M5-era results are unchanged.
+    model_mask = bytearray(w * h)
     for o in objs:
         positions, faces = _obj_world_geometry(o)
         m = sil_engine.project_mesh_silhouette(
             positions, faces, projection="orthographic",
-            resolution=res_proj, calib=calib,
+            resolution=(w, h), calib=calib,
             margin=float(p.get("margin", 0.08)))
         if len(objs) == 1:
             model_mask = m
@@ -574,21 +581,20 @@ def _op_silhouette_compare(ctx: BlenderContext, p: dict) -> dict:
             for i, v in enumerate(m):
                 if v:
                     model_mask[i] = 1
-    if (w, h) != (res_proj, res_proj):
-        # resample model mask to reference resolution (nearest)
-        out = bytearray(w * h)
-        for y in range(h):
-            for x in range(w):
-                sx = min(x * res_proj // w, res_proj - 1)
-                sy = min(y * res_proj // h, res_proj - 1)
-                out[y * w + x] = model_mask[sy * res_proj + sx]
-        model_mask = out
     normalized = bool(p.get("normalized", True))
     res = sil_engine.compare_silhouettes(ref_mask, model_mask, w, h,
                                          normalized=normalized)
     diff = res.pop("diff_rgba")
     os.makedirs(os.path.join(ctx.project_dir, _MASK_DIR), exist_ok=True)
     tag = "_".join(o.name for o in objs) if len(objs) > 1 else obj.name
+    # Filesystem-safe diff filename: macOS/EXT4 cap filenames at 255 bytes.
+    # An assembly of many components (e.g. a 24-part character) would
+    # otherwise overflow when their names are joined. Cap the tag and append
+    # a short hash of the full tag so distinct object sets stay distinct.
+    _MAX_TAG = 120
+    if len(tag) > _MAX_TAG:
+        digest = hashlib.sha1(tag.encode("utf-8")).hexdigest()[:8]
+        tag = f"{tag[:_MAX_TAG]}_{digest}"
     diff_rel = os.path.join(_MASK_DIR, f"{rid}_{tag}_{role}_diff.png")
     diff_path = os.path.join(ctx.project_dir, diff_rel)
     _save_rgba(diff_path, w, h, diff)

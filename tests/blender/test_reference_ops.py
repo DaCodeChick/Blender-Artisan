@@ -291,6 +291,72 @@ def test_silhouette_compare_measured_difference():
     assert os.path.exists(d["diff_path"])
 
 
+def test_silhouette_compare_non_square_frame():
+    # M7 metric-validation regression: a non-square reference must be
+    # compared in its true (w, h) pixel frame. Before the fix, the
+    # square min(w, h) projection buffer truncated content below the
+    # buffer height and the resample stretched the survivors, so a
+    # top-half object against a top-half reference scored ~0.5 instead
+    # of ~1.0.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ctx = make_ctx()
+    add_box("TopHalf", size=(2, 1, 2), location=(1, 0, 3))
+    src = os.path.join(tempfile.mkdtemp(), "nonsquare.png")
+    make_png(src, 64, 128,
+             lambda x, y: (0.9, 0.1, 0.1, 1.0) if y < 64
+             else (0.5, 0.5, 0.5, 1.0))
+    ex(ctx, "reference.set", {
+        "id": "ns", "target_name": "TopHalf", "role": "front",
+        "projection": "orthographic", "source_path": src,
+        "calibration": {"projection": "orthographic",
+                        "u_axis": [1.0, 0.0, 0.0],
+                        "d_axis": [0.0, 0.0, -1.0],
+                        "origin_world": [0.0, 0.0, 4.0],
+                        "origin_px": [0, 0], "world_per_pixel": 1.0 / 32.0},
+        "provenance": "inferred", "notes": "non-square frame test"})
+    d = ex(ctx, "silhouette.compare", {
+        "reference_id": "ns", "object": "TopHalf", "role": "front",
+        "normalized": False, "background_rgb": [0.5, 0.5, 0.5]})
+    assert d["iou"] > 0.9, d["iou"]
+
+
+def test_silhouette_compare_diff_filename_capped_for_many_objects():
+    # Production regression (M7): comparing an assembly of many components
+    # joined every object name into the diff-image filename, overflowing
+    # the 255-byte filesystem limit -- the 24-component character failed
+    # to write its diff and silhouette.compare raised E_UNEXPECTED. The
+    # tag is now capped (120 chars + short hash). These four long names
+    # join to >237 chars, so the UNCAPPED name would exceed 255 bytes.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    ctx = make_ctx()
+    names = []
+    for k in range(4):
+        nm = f"component_{k}_" + "y" * 62  # ~74 chars each
+        add_box(nm, size=(1, 1, 1), location=(k * 0.6, 0, 1))
+        names.append(nm)
+    joined = "_".join(names)
+    assert len(joined) > 237, len(joined)  # would overflow uncapped
+    src = os.path.join(tempfile.mkdtemp(), "manycomp.png")
+    make_png(src, 64, 64,
+             lambda x, y: (0.9, 0.1, 0.1, 1.0) if y < 32
+             else (0.5, 0.5, 0.5, 1.0))
+    ex(ctx, "reference.set", {
+        "id": "mc", "target_name": names[0], "role": "front",
+        "projection": "orthographic", "source_path": src,
+        "calibration": {"projection": "orthographic",
+                        "u_axis": [1.0, 0.0, 0.0],
+                        "d_axis": [0.0, 0.0, -1.0],
+                        "origin_world": [0.0, 0.0, 2.0],
+                        "origin_px": [0, 0], "world_per_pixel": 1.0 / 32.0},
+        "provenance": "inferred", "notes": "many-object filename test"})
+    d = ex(ctx, "silhouette.compare", {
+        "reference_id": "mc", "objects": names, "role": "front",
+        "normalized": False, "background_rgb": [0.5, 0.5, 0.5]})
+    base = os.path.basename(d["diff_path"])
+    assert len(base.encode("utf-8")) < 255, base
+    assert os.path.exists(d["diff_path"])
+
+
 def test_wireframe_and_overlay_render_restore():
     bpy.ops.wm.read_factory_settings(use_empty=True)
     ctx = make_ctx()

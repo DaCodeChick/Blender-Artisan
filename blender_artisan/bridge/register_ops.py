@@ -130,6 +130,10 @@ def register_all() -> None:
     # provenance-tracked reporter observations).
     from .sheet_ops import register_sheet_ops
     register_sheet_ops(registry)
+    # Milestone 7: contour-driven cross-section construction (reuses the
+    # mesh.loft construction path; no second geometry engine).
+    from .contour_ops import register_contour_ops
+    register_contour_ops(registry)
     global REGISTRY
     REGISTRY = registry
 

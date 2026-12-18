@@ -181,6 +181,38 @@ def test_project_exact_calibration_mapping():
     assert (y0, y1) == (31, 62)
 
 
+def test_project_non_square_exact_frame_no_truncation():
+    # M7 metric-validation regression: on a non-square frame the
+    # exact-calibration mapping must place content at true reference
+    # rows. The historical square min(w, h) buffer truncated everything
+    # below the buffer height (probe: a slab at 602-688px of a
+    # 309x688 reference vanished at res=309 but landed at res=688).
+    wpp = 1.6 / 688
+    calib = {"projection": "orthographic", "u_axis": [1.0, 0.0, 0.0],
+             "d_axis": [0.0, 0.0, -1.0], "origin_world": [0.0, 0.0, 1.6],
+             "origin_px": [0, 0], "world_per_pixel": wpp}
+    # feet slab: z 0..0.2 -> d 602..688px -> bottom-up rows ~0..85
+    positions = []
+    for z in (0.0, 0.2):
+        for x, y in ((-0.1, -0.1), (0.1, -0.1), (0.1, 0.1), (-0.1, 0.1)):
+            positions += [x, y, z]
+    faces = [[0, 1, 2, 3], [7, 6, 5, 4], [0, 1, 5, 4], [1, 2, 6, 5],
+             [2, 3, 7, 6], [3, 0, 4, 7]]
+    m = silhouette.project_mesh_silhouette(positions, faces,
+                                           projection="orthographic",
+                                           resolution=(309, 688),
+                                           calib=calib)
+    assert len(m) == 309 * 688
+    x0, y0, x1, y1 = silhouette.bbox(m, 309, 688)
+    assert 0 <= y0 and y1 <= 86, (y0, y1)
+    assert y1 >= 80, (y0, y1)
+    # the square 309 buffer must truncate it entirely (documented defect)
+    m_sq = silhouette.project_mesh_silhouette(positions, faces,
+                                              projection="orthographic",
+                                              resolution=309, calib=calib)
+    assert silhouette.area(m_sq) == 0
+
+
 def test_project_auto_fit_still_centers():
     faces = [[0, 1, 2, 3]]
     positions = [0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1]

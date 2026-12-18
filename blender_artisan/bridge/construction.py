@@ -237,6 +237,12 @@ def _register_construction_mesh_ops(reg: OperationRegistry) -> None:
                       description="Cap the top ring with an n-gon face."),
             ParamSpec(name="smooth", type="boolean", default=True,
                       description="Smooth shading."),
+            ParamSpec(name="closed", type="boolean", default=True,
+                      description="True (default): rings are closed loops "
+                                  "(wrap edge between first and last point). "
+                                  "False: rings are open polylines (garment "
+                                  "sheets, e.g. a cape) bridged without "
+                                  "wrap; caps are then invalid."),
         ]),
         tags=["mesh", "loft", "construction", "profiles", "cross-section",
               "connected", "structure"],
@@ -620,31 +626,40 @@ def _register_plan_ops(reg: OperationRegistry) -> None:
 # handlers: construction
 # ---------------------------------------------------------------------------
 
-def _op_loft(ctx: BlenderContext, p: dict) -> dict:
-    try:
-        rings = loft_engine.validate_profiles(p["profiles"])
-    except loft_engine.LoftError as exc:
-        raise ValidationError(f"invalid profiles: {exc}") from exc
+def _build_loft(ctx: BlenderContext, rings: List[List[tuple]], name: str,
+                cap_start: bool, cap_end: bool, smooth: bool,
+                closed: bool = True) -> dict:
+    """Build and verify a lofted object from validated rings.
+
+    Shared by ``mesh.loft`` and ``mesh.loft_contour`` (contour-driven
+    cross-sections reuse the exact same bmesh construction path — there
+    is no second geometry engine). Raises ExecutionError if the produced
+    structure does not match the deterministic expectation.
+    """
     ring_size = len(rings[0])
     expected = loft_engine.loft_face_indices(
-        ring_size, len(rings), cap_start=p["cap_start"], cap_end=p["cap_end"])
+        ring_size, len(rings), cap_start=cap_start, cap_end=cap_end,
+        closed=closed)
 
     bm = bmesh.new()
     try:
         ring_verts: List[List[bmesh.types.BMVert]] = []
         for ring in rings:
             ring_verts.append([bm.verts.new(pt) for pt in ring])
+        span = ring_size if closed else ring_size - 1
         ring_edges: List[List[bmesh.types.BMEdge]] = []
         for rv in ring_verts:
-            ring_edges.append([bm.edges.new((rv[k], rv[(k + 1) % ring_size]))
-                               for k in range(ring_size)])
+            ring_edges.append([
+                bm.edges.new((rv[k], rv[(k + 1) % ring_size] if closed
+                              else rv[k + 1]))
+                for k in range(span)])
         # side walls: Blender's established bridging facility
         for i in range(len(ring_verts) - 1):
             bmesh.ops.bridge_loops(bm, edges=ring_edges[i] + ring_edges[i + 1])
         # caps: n-gon faces from the ordered ring vertices
-        if p["cap_start"]:
+        if cap_start:
             bm.faces.new(list(reversed(ring_verts[0])))
-        if p["cap_end"]:
+        if cap_end:
             bm.faces.new(ring_verts[-1])
         bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
         # verify the produced structure matches the deterministic expectation
@@ -654,7 +669,7 @@ def _op_loft(ctx: BlenderContext, p: dict) -> dict:
                 f"loft structure mismatch: produced v={len(bm.verts)} "
                 f"f={len(bm.faces)}, expected v={expected['vertex_count']} "
                 f"f={expected['face_count']}")
-        result = _finish_mesh(ctx, p["name"], bm, smooth=p["smooth"])
+        result = _finish_mesh(ctx, name, bm, smooth=smooth)
         bm = None  # _finish_mesh freed it
     finally:
         if bm is not None:
@@ -666,12 +681,27 @@ def _op_loft(ctx: BlenderContext, p: dict) -> dict:
         "rings": len(rings),
         "ring_size": ring_size,
         "caps": expected["caps"],
+        "closed": bool(closed),
         "structure_verified": True,
         "topology": report,
         # _finish_mesh already recorded the "created:" revision
         "revision": ctx.project.current_revision,
     })
     return result
+
+
+def _op_loft(ctx: BlenderContext, p: dict) -> dict:
+    closed = bool(p.get("closed", True))
+    try:
+        rings = loft_engine.validate_profiles(p["profiles"], closed=closed)
+    except loft_engine.LoftError as exc:
+        raise ValidationError(f"invalid profiles: {exc}") from exc
+    if not closed and (p["cap_start"] or p["cap_end"]):
+        raise PreconditionsError(
+            "open rings cannot be capped; set closed=true or remove the "
+            "cap flags")
+    return _build_loft(ctx, rings, p["name"], p["cap_start"], p["cap_end"],
+                       p["smooth"], closed=closed)
 
 
 def _op_extrude_faces(ctx: BlenderContext, p: dict) -> dict:

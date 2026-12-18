@@ -387,12 +387,21 @@ def _triangulate_polygon(poly: Sequence[Sequence[float]]) -> List[Tuple[int, int
 def project_mesh_silhouette(positions: Sequence[float],
                             faces: Sequence[Sequence[int]],
                             projection: str = "orthographic",
-                            resolution: int = 256,
+                            resolution: object = 256,
                             calib: Optional[dict] = None,
                             camera: Optional[dict] = None,
                             margin: float = 0.08) -> bytearray:
-    """Rasterize the mesh silhouette into a `resolution` x `resolution`
-    mask.
+    """Rasterize the mesh silhouette into a mask.
+
+    ``resolution`` is either an int (square ``res x res`` buffer, the
+    historical behaviour) or a ``(width, height)`` tuple for a
+    non-square frame. Non-square frames matter: the exact-calibration
+    mapping places world points at their true reference pixel rows, so
+    a square buffer smaller than a tall reference truncates everything
+    below the buffer height (observed on 309x688 sheet crops: content
+    at 602-688px vanished at res=309 but landed correctly at res=688).
+    Passing the reference's true ``(w, h)`` keeps the projection in the
+    reference's pixel space without truncation or resampling.
 
     Two pixel mappings are supported:
 
@@ -413,7 +422,11 @@ def project_mesh_silhouette(positions: Sequence[float],
     triangles with any vertex behind the camera plane are skipped (a
     documented limitation, not a silent correction).
     """
-    _check_size(resolution, resolution)
+    if isinstance(resolution, (tuple, list)):
+        res_w, res_h = int(resolution[0]), int(resolution[1])
+    else:
+        res_w = res_h = int(resolution)
+    _check_size(res_w, res_h)
     if not positions:
         raise SilhouetteError("empty mesh")
     n_verts = len(positions) // 3
@@ -486,7 +499,7 @@ def project_mesh_silhouette(positions: Sequence[float],
 
         def to_px(p):
             return (ox + (p[0] - base_u) / s,
-                    (resolution - 1) - (oy + (p[1] - base_d) / s))
+                    (res_h - 1) - (oy + (p[1] - base_d) / s))
     else:
         xs = [p[0] for p in finite]
         ys = [p[1] for p in finite]
@@ -494,14 +507,15 @@ def project_mesh_silhouette(positions: Sequence[float],
         min_y, max_y = min(ys), max(ys)
         span_x = max(max_x - min_x, 1e-9)
         span_y = max(max_y - min_y, 1e-9)
-        scale = resolution * (1.0 - 2.0 * margin) / max(span_x, span_y)
-        off_x = (resolution - span_x * scale) / 2.0 - min_x * scale
-        off_y = (resolution - span_y * scale) / 2.0 - min_y * scale
+        scale = (min(res_w, res_h) * (1.0 - 2.0 * margin)
+                 / max(span_x, span_y))
+        off_x = (res_w - span_x * scale) / 2.0 - min_x * scale
+        off_y = (res_h - span_y * scale) / 2.0 - min_y * scale
 
         def to_px(p):
             return (p[0] * scale + off_x, p[1] * scale + off_y)
 
-    mask = bytearray(resolution * resolution)
+    mask = bytearray(res_w * res_h)
     for face in faces:
         if len(face) < 3:
             continue
@@ -516,15 +530,15 @@ def project_mesh_silhouette(positions: Sequence[float],
                 continue
             px = [to_px(p) for p in tri]
             x0 = max(int(min(p[0] for p in px)), 0)
-            x1 = min(int(max(p[0] for p in px)) + 1, resolution - 1)
+            x1 = min(int(max(p[0] for p in px)) + 1, res_w - 1)
             y0 = max(int(min(p[1] for p in px)), 0)
-            y1 = min(int(max(p[1] for p in px)) + 1, resolution - 1)
+            y1 = min(int(max(p[1] for p in px)) + 1, res_h - 1)
             (ax, ay), (bx, by), (cx, cy) = px
             denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
             if abs(denom) < 1e-12:
                 continue
             for y in range(y0, y1 + 1):
-                row = y * resolution
+                row = y * res_w
                 for x in range(x0, x1 + 1):
                     # 2x2 supersampled coverage: a pixel is foreground when
                     # >= half its area is inside, matching the >=0.5-alpha
