@@ -66,7 +66,7 @@ These are observed constraints, not substitutes for checking behavior after Blen
 ## 5. Test strategy and honest verification
 
 - Start with the smallest relevant pure-Python test, then targeted headless Blender integration, then targeted GUI test. Run the complete suites once the fix is stable.
-- Use isolated Blender user configurations for automated tests. Do not overwrite the user's preferences, startup file, active project, or live workspace.
+- Automated Blender verification must use isolated processes (`--background`, `--factory-startup`, isolated user configuration) unless the user explicitly authorizes testing against their active Blender session. Use isolated Blender user configurations for automated tests. Do not overwrite the user's preferences, startup file, active project, or live workspace.
 - GUI tests must verify observable state (area geometry, displayed controls, events, process exit), not merely operator return codes or screenshot creation.
 - Test runners must propagate assertion failures, Python exceptions, Blender draw exceptions, and subprocess nonzero exits to their final exit status.
 - Distinguish scripted/mock OpenAI-compatible endpoint tests from live inference against oMLX, LM Studio, or another real model server.
@@ -92,3 +92,22 @@ Report concisely:
 6. **Retry accounting:** number of reproduction attempts and why any retries were justified.
 
 If blocked after two reproductions, stop and provide this report **before** further execution. Do not replace a diagnosis with “I'll try again.”
+
+## 8. Progress and completion reporting hygiene
+
+- Progress updates state what was completed, what is being investigated,
+  what was verified, and what remains blocked — concisely, then act. Do not
+  restate established safety rules in routine updates; complying with them
+  does not require announcing them.
+- Do not mention disabled, unavailable, irrelevant, or unused tools in
+  routine progress updates or completion reports unless their status
+  materially affects the task, the verification, or a requested audit.
+  Report actual actions, results, failures, and relevant limitations.
+- This is a reporting policy, not a prohibition on discussing tools: answer
+  explicit questions about MCP or any other tool normally; report a blocker
+  when an unavailable tool genuinely blocks the task; and never conceal real
+  tool usage or security-relevant events — report those accurately.
+- Completion reports distinguish actual actions from hypothetical avoidance:
+  state what was done and how it was verified ("I did X, verified by Y"),
+  not what was merely not invoked. Hypothetical safety narration belongs
+  only when the user asks about it or an audit requires it.
