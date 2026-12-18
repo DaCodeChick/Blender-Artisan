@@ -38,7 +38,7 @@ class ReferenceSpec:
     __slots__ = ("id", "target_name", "role", "custom_role", "projection",
                  "source_path", "managed_path", "owned_copy",
                  "width_px", "height_px", "coordinate", "scale",
-                 "calibration", "provenance", "notes",
+                 "calibration", "provenance", "notes", "acquisition",
                  "created_ts", "updated_ts")
 
     def __init__(self, id: str, target_name: str, role: str = "front",
@@ -48,7 +48,8 @@ class ReferenceSpec:
                  height_px: int = 0, coordinate: Optional[dict] = None,
                  scale: Optional[dict] = None,
                  calibration: Optional[dict] = None,
-                 provenance: str = "user", notes: str = ""):
+                 provenance: str = "user", notes: str = "",
+                 acquisition: Optional[dict] = None):
         self.id = id
         self.target_name = target_name
         self.role = role
@@ -64,6 +65,7 @@ class ReferenceSpec:
         self.calibration = calibration
         self.provenance = provenance
         self.notes = notes
+        self.acquisition = acquisition  # M4 §8: source identity/hash metadata
         now = time.time()
         self.created_ts = now
         self.updated_ts = now
@@ -103,6 +105,7 @@ class ReferenceSpec:
             "calibration": self.calibration,
             "provenance": self.provenance,
             "notes": self.notes,
+            "acquisition": self.acquisition,
             "created_ts": self.created_ts,
             "updated_ts": self.updated_ts,
         }
@@ -125,6 +128,7 @@ class ReferenceSpec:
             calibration=d.get("calibration"),
             provenance=d.get("provenance", "user"),
             notes=d.get("notes", ""),
+            acquisition=d.get("acquisition"),
         )
         for attr in ("created_ts", "updated_ts"):
             if isinstance(d.get(attr), (int, float)):

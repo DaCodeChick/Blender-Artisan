@@ -123,6 +123,9 @@ def register_all() -> None:
     # Milestone 3: references, calibration, landmarks, silhouettes.
     from .reference_ops import register_reference_ops
     register_reference_ops(registry)
+    # Milestone 4: external-agent reference acquisition (§8/§9).
+    from .acquisition import register_all as register_acquisition_ops
+    register_acquisition_ops(registry)
     global REGISTRY
     REGISTRY = registry
 

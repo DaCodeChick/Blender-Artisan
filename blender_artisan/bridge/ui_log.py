@@ -8,8 +8,8 @@ via their properties — direct list operations (``logs.append(str)`` or
 helper is the single place that knows how to append correctly.
 
 Threading model:
-- ``push()`` / ``push_probe()`` are safe from ANY thread. They enqueue
-  under a lock; nothing touches bpy from the worker thread.
+- ``push()`` is safe from ANY thread. It enqueues under a lock; nothing
+  touches bpy from the worker thread.
 - A persistent main-thread timer (started by ``start()``, which must be
   called from the main thread at addon registration) drains the queue
   into ``scene.artisan.logs``, bounded to ``MAX_ENTRIES`` entries.
@@ -30,7 +30,7 @@ MAX_ENTRIES = 200
 _FLUSH_INTERVAL = 0.25
 
 _lock = Lock()
-# queue items are either str (a log line) or ("probe", state, message)
+# queue items are plain log lines
 _queue: deque[Union[str, tuple]] = deque()
 _timer_running = False
 
@@ -39,19 +39,6 @@ _timer_running = False
 # pure formatting (no bpy) — unit-testable
 # ---------------------------------------------------------------------------
 
-def format_probe_message(info: dict, base_url: str = "") -> str:
-    """Turn a LLMClient.probe() result into a clear user-facing line."""
-    if info.get("reachable"):
-        models = info.get("models") or []
-        where = base_url or "endpoint"
-        if models:
-            shown = ", ".join(str(m) for m in models[:6])
-            more = f" (+{len(models) - 6} more)" if len(models) > 6 else ""
-            return f"Endpoint OK ({where}) — {len(models)} model(s): {shown}{more}"
-        return f"Endpoint OK ({where}) — reachable, but no models listed"
-    return f"Endpoint probe FAILED — {info.get('error') or 'unknown error'}"
-
-
 # ---------------------------------------------------------------------------
 # thread-safe enqueue (any thread)
 # ---------------------------------------------------------------------------
@@ -59,13 +46,6 @@ def format_probe_message(info: dict, base_url: str = "") -> str:
 def push(message: str, kind: str = "log") -> None:
     with _lock:
         _queue.append(f"[{kind}] {message}")
-    _ensure_timer()
-
-
-def push_probe(state: str, message: str) -> None:
-    """Enqueue an endpoint-probe result; state is 'PENDING'|'OK'|'ERROR'."""
-    with _lock:
-        _queue.append(("probe", state, message))
     _ensure_timer()
 
 
@@ -95,12 +75,6 @@ def flush_once() -> int:
     logs = props.logs
     written = 0
     for entry in entries:
-        if isinstance(entry, tuple):  # probe result
-            _, state, message = entry
-            props.probe_state = state
-            props.probe_message = message
-            kind = "error" if state == "ERROR" else "state"
-            entry = f"[{kind}] {message}"
         item = logs.add()
         item.text = entry
         written += 1

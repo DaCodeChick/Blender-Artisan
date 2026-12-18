@@ -1,6 +1,11 @@
-"""Generic tool schemas exposed to the language model.
+"""Authoritative schemas of the seven model-facing tools (M4 §3).
 
-Exactly seven tools. Modeling capability is reached through `execute` with
+Single source of truth: extracted from the former agent/tools.py so the
+backend owns them independently of any agent implementation. Operation
+schemas are NOT defined here — they are derived from the operation registry
+(see backend/service.py), never duplicated by hand.
+
+Exactly seven tools. Modeling capability is reached through ``execute`` with
 on-demand schema retrieval — the catalog never rides in the request.
 """
 
@@ -30,8 +35,9 @@ DESCRIBE_TOOL = {
     "function": {
         "name": "describe",
         "description": (
-            "Get the full typed parameter schema and description for one operation. "
-            "Call before first use of any operation to learn exact parameter names."
+            "Get the full typed parameter schema and description for one operation, "
+            "plus the registry revision used for cache invalidation. Call before "
+            "first use of any operation to learn exact parameter names."
         ),
         "parameters": {
             "type": "object",
@@ -48,8 +54,8 @@ EXECUTE_TOOL = {
         "description": (
             "Execute a modeling/scene operation by name with validated parameters. "
             "Returns a structured result: {ok, data | error}. Check `ok` before "
-            "assuming anything succeeded. Destructive operations may require user "
-            "approval; the harness will pause and ask."
+            "assuming anything succeeded. Destructive operations require explicit "
+            "user approval; the backend pauses and requests it."
         ),
         "parameters": {
             "type": "object",
@@ -89,9 +95,9 @@ EVALUATE_TOOL = {
         "name": "evaluate",
         "description": (
             "Evaluate a target visually and/or geometrically. kind='renders' produces "
-            "diagnostic views (images are attached if the model supports vision; if not, "
-            "the harness reports this honestly and you get geometry metrics only). "
-            "kind='metrics' computes measurements without rendering."
+            "diagnostic views (image paths are returned; whether a model may see them "
+            "is the external agent's vision-capability decision, reported honestly "
+            "here). kind='metrics' computes measurements without rendering."
         ),
         "parameters": {
             "type": "object",
@@ -135,9 +141,10 @@ FINISH_TOOL = {
     "function": {
         "name": "finish",
         "description": (
-            "Declare the task complete (or failed). Summarize what was built, what "
-            "was verified, and any known limitations. Only call when the objective "
-            "is genuinely met or irrecoverably blocked."
+            "Record backend operation completion (or failure) for the project: what "
+            "was built, what was verified, and known limitations. This is a backend "
+            "operation record only — conversational task completion is owned by the "
+            "external agent, which decides when to stop its own run."
         ),
         "parameters": {
             "type": "object",

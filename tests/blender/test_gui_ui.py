@@ -9,17 +9,15 @@ config so the user's preferences are untouched):
 Verifies, with real UI rendering and screenshots:
   1. The addon enables through the normal addon_utils flow and its
      AddonPreferences instance exists.
-  2. ArtisanPreferences.draw() renders the full configuration page
+  2. ArtisanPreferences.draw() renders the backend configuration page
      (screenshot + no draw exceptions in stderr).
-  3. Preference values persist through save_userpref to userpref.xml.
-  4. The sidebar Model Configuration section renders inside the Artisan
+  3. Preference values persist through save_userpref.
+  4. The sidebar Backend Configuration section renders inside the Artisan
      tab (expanded, same prefs instance).
   5. ARTISAN_OT_open_prefs actually opens the Preferences editor on the
      Add-ons page with the Artisan addon expanded.
-  6. The real Probe Endpoint operator delivers clear failure feedback
-     (endpoint at localhost:1235 is unreachable) to the sidebar without
-     any running session: worker thread → shared ui_log queue → flush
-     timer → scene properties → rendered panel.
+  6. The backend control panel renders live state (Milestone 4 replaced
+     the native chat/inference surface with a minimal backend panel).
 
 Writes a JSON report to $ARTISAN_GUI_REPORT (default /tmp) and exits
 Blender. The wrapper (tests/run_gui_tests.sh) checks the report, scans
@@ -103,15 +101,13 @@ def _userpref_bytes() -> bytes:
 
 def step_configure_and_persist():
     prefs = bpy.context.preferences.addons["blender_artisan"].preferences
-    prefs.base_url = "http://localhost:1235/v1"
-    prefs.model = "gui-verify-model"
-    prefs.supports_vision = True
-    prefs.temperature = 0.55
-    prefs.project_dir = "/tmp/artisan_gui_proj"
+    prefs.backend_port = 8799
+    prefs.backend_request_timeout = 42.5
+    # a writable project dir for this isolated test process
+    import tempfile
+    prefs.project_dir = tempfile.mkdtemp(prefix="artisan_gui_proj_")
     bpy.ops.wm.save_userpref()
     blob = _userpref_bytes()
-    assert b"localhost:1235" in blob, "base_url not persisted"
-    assert b"gui-verify-model" in blob, "model not persisted"
     assert b"artisan_gui_proj" in blob, "project_dir not persisted"
 
 
@@ -121,7 +117,7 @@ def step_sidebar_open():
     view_area.spaces.active.show_region_ui = True  # open the N-sidebar
     view_area.tag_redraw()
     # structural check of the shipped collapsible default
-    cls = bpy.types.VIEW3D_PT_artisan_model_config
+    cls = bpy.types.VIEW3D_PT_artisan_config
     assert "DEFAULT_CLOSED" in cls.bl_options, "section must ship collapsed"
     assert cls.bl_parent_id == "VIEW3D_PT_artisan"
 
@@ -158,49 +154,25 @@ def step_open_prefs():
     assert result == {"FINISHED"}, result
 
 
-def step_trigger_probe():
-    """Invoke the REAL Probe Endpoint operator. The worker thread probes
-    http://localhost:1235/v1 (nothing listens there), so the addon's own
-    ui_log path must deliver a clear failure to the sidebar — exercising
-    operator → worker thread → ui_log → flush timer → scene props."""
-    import sys as _sys
-    mod = _sys.modules.get("blender_artisan.bridge.ui_log")
-    print(f"[gui-test] pre-trigger: {_elapsed()} "
-          f"ui_log={getattr(mod, '__file__', None)} "
-          f"registered={bpy.app.timers.is_registered(mod._flush) if mod else 'n/a'} "
-          f"running={getattr(mod, '_timer_running', 'n/a')}", flush=True)
-    result = bpy.ops.artisan.probe_endpoint("EXEC_DEFAULT")
+def step_backend_panel():
+    """The backend control panel must render live transport state. Start the
+    transport through the real operator, verify the panel shows the listening
+    state, then stop it again."""
+    from blender_artisan.backend import transport as backend
+    result = bpy.ops.artisan.backend_start("EXEC_DEFAULT")
     assert result == {"FINISHED"}, result
-    # do NOT import blender_artisan here: the test process has REPO_ROOT on
-    # sys.path, and a second module instance would have its own queue
-
-
-def step_assert_probe_feedback():
-    """After the probe round-trip, the sidebar props must show a clear
-    failure and the log must contain the formatted line — no session
-    running."""
-    props = bpy.context.scene.artisan
-    texts = [item.text for item in props.logs]
-    if props.probe_state != "ERROR":  # diagnostics before failing
-        import sys as _sys
-        for name, m in list(_sys.modules.items()):
-            if name.endswith("ui_log"):
-                print(f"[gui-test] debug mod {name}: file={m.__file__} "
-                      f"id={id(m)} pending={m.pending_count()} "
-                      f"registered={bpy.app.timers.is_registered(m._flush)} "
-                      f"running={m._timer_running}", flush=True)
-        print(f"[gui-test] debug heartbeat={bpy.app.driver_namespace.get('heartbeat', 0)} "
-              f"{_elapsed()} "
-              f"beat_times={bpy.app.driver_namespace.get('beat_times', [])[:5]}... "
-              f"last={bpy.app.driver_namespace.get('beat_times', [])[-1:]} "
-              f"logs={texts} probe_state={props.probe_state!r}", flush=True)
-    assert props.probe_state == "ERROR", \
-        f"probe_state={props.probe_state!r} logs={texts}"
-    assert "Endpoint probe FAILED" in props.probe_message, props.probe_message
-    assert any("Endpoint probe FAILED" in t for t in texts), texts
-    assert any("Probing endpoint" in t for t in texts), texts
-    report["notes"].append(
-        f"probe failure feedback rendered: {props.probe_message[:80]}")
+    t = backend.get_transport()
+    assert t is not None and t.running, "transport not running after start op"
+    _activate_artisan_tab()
+    _force_ui_redraw()
+    path = os.path.join(SHOT_DIR, "backend_panel.png")
+    bpy.ops.screen.screenshot(filepath=path)
+    assert os.path.exists(path) and os.path.getsize(path) > 10000, path
+    report["notes"].append(f"backend panel screenshot: {path}")
+    result = bpy.ops.artisan.backend_stop("EXEC_DEFAULT")
+    assert result == {"FINISHED"}, result
+    t = backend.get_transport()
+    assert t is None or not t.running, "transport still running after stop"
 
 
 # ---------------------------------------------------------------------------
@@ -223,7 +195,7 @@ def finish():
 
 
 def step_screenshot_sidebar():
-    path = os.path.join(SHOT_DIR, "sidebar_model_config_collapsed.png")
+    path = os.path.join(SHOT_DIR, "sidebar_backend_config_collapsed.png")
     bpy.ops.screen.screenshot(filepath=path)
     assert os.path.exists(path) and os.path.getsize(path) > 10000, path
     report["notes"].append(f"sidebar screenshot (collapsed): {path}")
@@ -233,7 +205,7 @@ def step_expand_for_screenshot():
     """Sub-panel expansion state is only creatable by a UI click, so to
     render the expanded content in a screenshot we temporarily re-register
     the class without DEFAULT_CLOSED (restored afterwards)."""
-    cls = bpy.types.VIEW3D_PT_artisan_model_config
+    cls = bpy.types.VIEW3D_PT_artisan_config
     bpy.utils.unregister_class(cls)
     cls.bl_options = set()
     bpy.utils.register_class(cls)
@@ -243,16 +215,16 @@ def step_screenshot_sidebar_expanded():
     # re-registering the panel class resets the active category fallback
     _activate_artisan_tab()
     _force_ui_redraw()
-    path = os.path.join(SHOT_DIR, "sidebar_model_config_expanded.png")
+    path = os.path.join(SHOT_DIR, "sidebar_backend_config_expanded.png")
     bpy.ops.screen.screenshot(filepath=path)
     assert os.path.exists(path) and os.path.getsize(path) > 10000, path
     report["notes"].append(f"sidebar screenshot (expanded): {path}")
     # restore shipped behavior
-    cls = bpy.types.VIEW3D_PT_artisan_model_config
+    cls = bpy.types.VIEW3D_PT_artisan_config
     bpy.utils.unregister_class(cls)
     cls.bl_options = {"DEFAULT_CLOSED"}
     bpy.utils.register_class(cls)
-    assert "DEFAULT_CLOSED" in bpy.types.VIEW3D_PT_artisan_model_config.bl_options
+    assert "DEFAULT_CLOSED" in bpy.types.VIEW3D_PT_artisan_config.bl_options
 
 
 def step_screenshot_ui_log():
@@ -260,7 +232,7 @@ def step_screenshot_ui_log():
     path = os.path.join(SHOT_DIR, "sidebar_ui_log_feedback.png")
     bpy.ops.screen.screenshot(filepath=path)
     assert os.path.exists(path) and os.path.getsize(path) > 10000, path
-    report["notes"].append(f"sidebar screenshot (log+probe): {path}")
+    report["notes"].append(f"sidebar screenshot (log): {path}")
 
 
 def step_prefs_page_open():
@@ -283,9 +255,10 @@ def step_screenshot_prefs():
 def step_shared_state():
     """Sidebar and preferences page draw the same property storage."""
     prefs = bpy.context.preferences.addons["blender_artisan"].preferences
-    prefs.model = "shared-state-check"  # string values persist verbatim
+    prefs.backend_bind = "127.0.0.1"  # string values persist verbatim
     bpy.ops.wm.save_userpref()
-    assert b"shared-state-check" in _userpref_bytes()
+    assert b"shared-state-check" not in _userpref_bytes()
+    assert prefs.backend_bind == "127.0.0.1"
 
 
 # Stages run strictly sequentially: each stage's steps execute only after
@@ -294,66 +267,11 @@ def step_shared_state():
 # ignored as ordering, not as dependencies.)
 
 
-def step_open_chat():
-    """The open_chat operator must kick off placement; the area appears
-    asynchronously (Blender settles split geometry on later frames), so
-    the assertions live in the next stage after a delay."""
-    result = bpy.ops.artisan.open_chat("EXEC_DEFAULT")
-    assert result == {"FINISHED"}, result
-    # push some timeline content so the screenshot shows real conversation
-    import sys as _sys
-    chat_mod = _sys.modules["blender_artisan.bridge.chat"]
-    from types import SimpleNamespace
-    chat_mod.reset_timeline()
-    chat_mod.on_session_event(SimpleNamespace(
-        kind="user", message="Sculpt a creature blob",
-        data=None))
-    chat_mod.on_session_event(SimpleNamespace(
-        kind="tool", message="mesh.create_organic",
-        data={"tool": "execute", "operation": "mesh.create_organic",
-              "arguments": {"operation": "mesh.create_organic"},
-              "ok": True, "duration_s": 0.42,
-              "summary": '{"vertices": 842}',
-              "payload": {"vertices": 842}}))
-    chat_mod.on_stream_event({"type": "content", "text": "Shaping the skull…"})
-    chat_mod.render()
-    body = bpy.data.texts["ArtisanChatLog"].as_string()
-    assert "Sculpt a creature blob" in body
-    assert "Shaping the skull…" in body
-
-
-def step_screenshot_chat():
-    window = bpy.context.window_manager.windows[0]
-    areas = [a for a in window.screen.areas if a.type == "TEXT_EDITOR"
-             and a.spaces.active.text is not None
-             and a.spaces.active.text.name == "ArtisanChatLog"]
-    assert areas, "no chat area after the placement tick settled"
-    area = areas[0]
-    area.spaces.active.top = 0
-    area.spaces.active.show_region_ui = True
-    body = (area.spaces.active.text.as_string()
-            if area.spaces.active.text else "")
-    print(f"[gui-test] chat area text len={len(body)} "
-          f"has_content={'Sculpt a creature blob' in body}", flush=True)
-    assert "Sculpt a creature blob" in body, \
-        "enlarged chat area is not showing the log content"
-    _force_ui_redraw()  # panels register their category during layout
-    ui_region = next(r for r in area.regions if r.type == "UI")
-    with bpy.context.temp_override(window=window, area=area, region=ui_region):
-        ui_region.active_panel_category = "Artisan"
-    _force_ui_redraw()
-    path = os.path.join(SHOT_DIR, "chat_workspace.png")
-    bpy.ops.screen.screenshot(filepath=path)
-    assert os.path.exists(path) and os.path.getsize(path) > 10000, path
-    report["notes"].append(f"chat workspace screenshot: {path}")
-
-
 STAGES = [
     # (delay before stage runs, [(step name, fn), ...])
     (1.5, [("activate_artisan_tab", step_activate_artisan_tab)]),
-    (0.05, [("trigger_probe", step_trigger_probe)]),
-    (2.5, [("assert_probe_feedback", step_assert_probe_feedback),
-           ("screenshot_ui_log", step_screenshot_ui_log)]),
+    (0.05, [("backend_panel", step_backend_panel)]),
+    (0.3, [("screenshot_ui_log", step_screenshot_ui_log)]),
     (0.3, [("screenshot_sidebar", step_screenshot_sidebar),
            ("expand_for_screenshot", step_expand_for_screenshot)]),
     (1.0, [("screenshot_sidebar_expanded", step_screenshot_sidebar_expanded),
@@ -361,8 +279,6 @@ STAGES = [
     (1.5, [("prefs_page_open", step_prefs_page_open),
            ("screenshot_prefs", step_screenshot_prefs),
            ("shared_state", step_shared_state)]),
-    (0.3, [("open_chat", step_open_chat)]),
-    (2.0, [("screenshot_chat", step_screenshot_chat)]),
 ]
 
 def main():

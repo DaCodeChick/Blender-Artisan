@@ -1,7 +1,7 @@
 [project]
 name = "blender-artisan"
 version = "0.1.0"
-description = "Blender-native AI agent harness for autonomous 3D asset creation"
+description = "Agent-independent Blender modeling backend for external AI agents"
 requires-python = ">=3.11"
 dependencies = []
 

@@ -121,9 +121,10 @@ class ProjectState:
         # landmark constraints (engine.landmarks.validate_constraint dicts):
         # distance / alignment / symmetry relationships between landmarks
         self.landmark_constraints: List[dict] = []
-        # last conversation snapshot for recovery after reopen/reload.
+        # NOTE (M4 §13): conversational history belongs to the external
+        # agent. Legacy project.json files may still carry a "conversation"
+        # key; it is ignored on load and never written again.
         # Messages only — never API keys or transport payloads.
-        self.conversation: Optional[dict] = None
         self.path = os.path.join(project_dir, "project.json")
 
     # -- persistence -------------------------------------------------------
@@ -145,7 +146,6 @@ class ProjectState:
             "references": self.references,
             "landmarks": self.landmarks,
             "landmark_constraints": self.landmark_constraints,
-            "conversation": self.conversation,
         }
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -180,8 +180,6 @@ class ProjectState:
         state.landmarks = lms if isinstance(lms, list) else []
         lmc = payload.get("landmark_constraints")
         state.landmark_constraints = lmc if isinstance(lmc, list) else []
-        conversation = payload.get("conversation")
-        state.conversation = conversation if isinstance(conversation, dict) else None
         state.path = path
         return state
 
@@ -287,23 +285,6 @@ class ProjectState:
                 return True
         return False
 
-    # -- conversation persistence --------------------------------------------
-
-    def save_conversation(self, messages: List[dict], state: str = "",
-                          extra: Optional[dict] = None) -> None:
-        snapshot = {
-            "messages": messages,
-            "state": state,
-            "saved_at": _now(),
-        }
-        if extra:
-            snapshot.update(extra)
-        self.conversation = snapshot
-
-    def clear_conversation(self) -> None:
-        self.conversation = None
-
-    # -- summaries for agent context --------------------------------------------------
 
     def inventory_summary(self) -> dict:
         return {

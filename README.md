@@ -1,14 +1,18 @@
 # Blender Artisan
 
-A **Blender-native AI agent harness**. The addon *is* the harness: it manages
-inference, reasoning state, operation discovery/execution, visual evaluation,
-and persistent project state directly inside Blender. No MCP, no external
-agent orchestration — the language model supplies the reasoning, the addon
-supplies the infrastructure.
+An **agent-independent Blender modeling backend**. The addon owns geometry,
+references, evaluation, execution, authorization, cancellation, checkpoints,
+persistence, and diagnostics. External agents (Pi first, via a replaceable
+adapter) own conversation, reasoning, model selection, budgets, and context.
+The two halves speak a versioned loopback JSON protocol
+([`docs/PROTOCOL.md`](docs/PROTOCOL.md)); adapters implement
+[`docs/ADAPTER_CONTRACT.md`](docs/ADAPTER_CONTRACT.md). No MCP, no second
+agent loop inside Blender.
 
 Target: Blender **5.3.x (tested on 5.3.1, macOS Apple Silicon)**; the
 `bl_info` floor declares 4.2 but older versions are not tested.
-Model-agnostic: any OpenAI-compatible endpoint (LM Studio, oMLX, etc.).
+Agent-agnostic: any external agent that speaks the protocol can drive it
+(Pi is the reference adapter; the backend hardcodes no model, key, or server).
 
 ## Architecture
 
@@ -24,194 +28,115 @@ blender_artisan/
 │   ├── deform.py      Radial falloff fields, local inflate/move/shrink,
 │   │                  localized Laplacian smoothing
 │   ├── organic.py     Seeded multi-lobe + value-noise radial displacement
+│   ├── acquisition.py Reference-acquisition guards (magic sniffing, SSRF
+│   │                  destination checks, size/dimension limits)
 │   └── metrics.py     Bounding boxes, proportions, volume/area, mirror
 │                      symmetry (quantized spatial hash)
-├── llm/           Model integration (stdlib urllib only)
-│   ├── config.py      Explicit endpoint capability declarations
-│   ├── parsing.py     Response normalization + JSON recovery from
-│   │                  malformed/model-prose output
-│   └── client.py      Blocking client + BackgroundLLM threaded worker
-├── agent/         Harness core (pure python, injectable runners)
-│   ├── tools.py       The 7 generic tools: discover, describe, execute,
-│   │                  inspect, evaluate, checkpoint, finish
-│   ├── prompts.py     Compact system prompts (namespace census only —
-│   │                  the operation catalog never rides in requests)
-│   └── session.py     State machine: budgets, compaction, approvals,
-│                      cancellation, honest vision degradation
+├── backend/       The agent-independent service layer (M4)
+│   ├── protocol.py    artisan-agent-protocol v1: envelopes, methods, codes
+│   ├── tooldefs.py    The 7 generic tool schemas (single source of truth)
+│   ├── service.py     Tool dispatch + validation + project recording
+│   ├── transport.py   Loopback HTTP transport: queue, approvals, cancel,
+│   │                  dedup, main-thread timer pump, graceful shutdown
+│   └── client.py      Stdlib client for scripts/tests
 └── bridge/        The only package that imports bpy
-    ├── addon_prefs.py Endpoint + capability configuration
+    ├── addon_prefs.py Backend transport configuration
     ├── services.py    Scene inspection, diagnostic rendering, checkpoints
     ├── register_ops.py Operation catalog (bmesh-backed)
-    ├── session_bridge.py bpy.app.timers main-thread driver
-    └── ui.py          Sidebar panel (task input, controls, log, approvals)
+    ├── acquisition.py Guarded reference acquisition ops (local/URL/artifact)
+    ├── documents.py   Optional PDF handlers (lazy PyMuPDF dependency)
+    └── ui.py          Minimal backend control panel + diagnostics
+integrations/pi/   The Pi adapter (TypeScript extension; the only adapter)
 ```
 
 ### Threading model
 
-- **Inference** runs on a daemon worker thread (`BackgroundLLM`); the main
-  thread only polls it — the UI never blocks on network I/O.
-- **Tool execution** happens on Blender's main thread, one tool per timer
-  tick, so cancellation, approvals, and budgets are enforced at cooperative
-  boundaries between operations (a Python timeout cannot safely interrupt an
+- **Transport** runs an HTTP server on its own threads; requests are queued
+  and executed **one per tick on Blender's main thread** via a bounded
+  `bpy.app.timers` pump, so geometry, approvals, and cancellation stay at
+  cooperative boundaries (a Python timeout cannot safely interrupt an
   arbitrary Blender operation — recovery is designed around this).
+- **Reference downloads** run on a worker thread; main-thread registration
+  happens through a bounded poll. Transport threads never touch bpy.
 
-### The internal API
+### The seven tools
 
-The model sees exactly seven generic tools. Modeling capability is reached
-through `execute` with on-demand schema retrieval:
+External agents see exactly seven generic tools. Modeling capability is
+reached through `execute` with on-demand schema retrieval:
 
 ```
 discover(namespace?, query?)   -> compact operation summaries
-describe(operation)            -> full typed parameter schema
+describe(operation)            -> full typed schema + registry revision
 execute(operation, parameters) -> {ok, data | error, warnings, duration_ms}
 inspect(target?)               -> scene inventory / measured object report
-evaluate(target, kind)         -> renders (vision) or metrics (always)
+evaluate(target, kind)         -> renders (paths) or metrics (always)
 checkpoint(action, ...)        -> save / list / restore scene checkpoints
-finish(success, summary)       -> end the task honestly
+finish(success, summary)       -> backend record; the agent owns the run
 ```
 
 Every execution is validated against its schema, gated on preconditions and
 destructiveness, logged into the persistent project database, and versioned.
+Operation schemas are derived from the registry — they are never duplicated
+in the protocol or the adapter.
 
 ### Persistent project state
 
 `<project_dir>/project.json` (default: `<blend dir>/.artisan/`) records
 objectives, constraints, stable object identities, the full operation
 history, geometry revisions, evaluation results, the current construction
-plan, and the checkpoint index.
+plan, reference provenance, and the checkpoint index.
 Checkpoints are real `.blend` copies under `.artisan/checkpoints/`;
-renders go to `.artisan/renders/`. The LLM transcript is never the source
-of truth.
+renders go to `.artisan/renders/`. Conversational history belongs to the
+external agent and is never embedded in Artisan projects (legacy `conversation`
+keys in old project files are ignored on load). The agent transcript is never
+the source of truth.
 
 ## Installation
 
 1. Zip the `blender_artisan/` folder (or point Blender at the repo).
 2. Blender → Preferences → Add-ons → Install… → select the zip → enable
    **Blender Artisan**.
-3. Open the 3D Viewport sidebar (N) → **Artisan** tab.
-4. Configure the model in either of two places — both draw the *same*
-   preference properties, so they never diverge:
-   - the **Artisan sidebar → Model Configuration** collapsible section
-     (Inference Endpoint, Model Capabilities, Generation, Harness), or
-   - **Add-on Preferences**, opened via the **Config** button in the
-     Artisan panel (navigates Blender straight to the addon's page), or
-     via Preferences → Add-ons → Blender Artisan.
-5. Set your endpoint **Base URL** (e.g. `http://localhost:1234/v1`),
-   **Model**, and declare its capabilities explicitly (tool calling,
-   vision, JSON mode, reasoning effort) — the harness never guesses.
-   Use **Probe Endpoint** in the panel to verify reachability and list
-   served model ids.
+3. Open the 3D Viewport sidebar (N) → **Artisan** tab → **Agent Backend**:
+   enable the transport (port, bind, request timeout) or press **Start
+   Backend**. The panel shows protocol version, connected clients, active
+   operations, pending approvals (approve/reject locally), and recent
+   diagnostics. The backend is loopback-only unless non-loopback binding is
+   explicitly enabled; the connection token lives in a 0600 file and is never
+   logged.
 
-## Running a task
+## Running with an external agent (Pi)
 
-### Chat workspace (conversational)
+The backend has no conversation UI by design — the external agent supplies
+one. The reference adapter is a Pi extension:
 
-Press **Open Chat** in the sidebar. Because Blender's Python API cannot
-register a new editor space type (that lives in C), the chat rides on a
-**Text Editor area** split off from the timeline/3D view — an honest
-native alternative, not a custom space type. It gives native scrolling,
-multiline input, and zero third-party dependencies.
+```bash
+# 1. start the backend (Blender sidebar, or the headless test host)
+# 2. point Pi at it and load the adapter
+ARTISAN_BACKEND_URL=http://127.0.0.1:8765 \
+ARTISAN_TOKEN_PATH=<project>/.artisan/backend.token \
+pi -e integrations/pi/artisan/index.ts
+```
 
-- The conversation timeline shows your messages, assistant replies
-  (streamed live as tokens arrive), reasoning when the endpoint exposes
-  it (never synthesized — the UI says when it is unavailable), tool
-  calls with arguments/duration/results, approval prompts, and errors.
-- A sidebar **Artisan Chat** panel (Text Editor N-panel) provides
-  Write / Send / Interrupt / Retry / Pause / Resume / Cancel, verbose
-  tool-payload toggle, and **Restore** (reloads the saved conversation
-  from `project.json` after a crash or addon reload).
-- Follow-ups keep the full context: scene inventory, selection, object
-  identities, constraints, and the whole operation history — no restart
-  per message. "Make the jaw narrower." or "Undo the last
-  deformation." continue the same session. Messages sent during an
-  active request are queued (or use **Interrupt** to preempt).
-- The header shows model, reasoning effort, state, elapsed time,
-  iteration count, estimated context usage, and current activity.
-- Streaming is standard SSE from any OpenAI-compatible endpoint; all
-  provider-specific parsing lives in `llm/streaming.py` behind the same
-  `LLMClient` adapter.
+The adapter registers the seven `artisan_*` tools with Pi, negotiates with
+`hello`, confirms destructive approvals through `ctx.ui.confirm` when a UI
+exists (the Blender backend panel is the local fallback otherwise — it never
+auto-approves), maps abort signals to `cancel`, and exposes `/artisan-status`.
+Pi keeps its own conversation, model configuration, budgets, and context;
+nothing about the model is hardcoded in the backend.
 
-#### Display modes
+Verification of this path (real Pi, real Blender, real model):
 
-The **Display** setting (Chat Workspace config, also in the Artisan Chat
-N-panel) controls information density. Modes filter the *structured*
-event history at render time — nothing is deleted from the underlying
-entries, so switching modes restores full detail immediately, even
-mid-stream:
+```bash
+./tests/run_pi_live.sh [report-json] [timeout-seconds]
+```
 
-| Mode | Shows | Hides |
-|---|---|---|
-| **Clean** | conversation, errors, approvals, compact activity | tool calls, JSON, reasoning, state/diagnostic lines |
-| **Balanced** (default) | + exposed reasoning, compact tool summaries (name/status/duration), one-line tool errors | raw JSON, arguments, verbose results, state/diagnostics |
-| **Debug** | everything: arguments, raw results, state transitions, diagnostics, usage | — (full payloads under the Verbose toggle) |
-
-Reasoning is only ever shown when the endpoint actually exposes it —
-never synthesized, never relabeled; it renders visually distinct from the
-assistant's reply and survives mode switches and conversation restore.
-
-#### Open / Close toggle
-
-The sidebar button is state-aware: **Open Chat** when no chat area
-exists, **Close Chat** when one does (the label follows manual closure
-or editor-type changes too). Closing removes only the Artisan-managed
-area (`area_close`, with an `area_join` fallback) — the session, inference
-in flight, conversation history, scene, and unrelated editors are all
-untouched, and reopening reconnects to the same conversation at the
-configured placement.
-
-#### Chat placement
-
-The **Chat Placement** preference (Configuration → Chat Workspace, also
-in the sidebar's Model Configuration section) chooses where Open Chat
-puts a *new* chat area:
-
-| Option | Result |
-|---|---|
-| **Left of Viewport** (default) | vertical column left of the 3D viewport, ~28% of its width |
-| **Right of Viewport** | vertical column right of the viewport |
-| **Top of Viewport** | horizontal area above the viewport, ~30% of its height |
-| **Bottom of Viewport** | horizontal area beneath the viewport, ~30% of its height |
-| **Reuse Existing** | reuse an open chat; fall back to Left when none exists |
-
-Chat Width (%)/Chat Height (%) are configurable (10–50%; Blender's split
-operator cannot give a newly created area more than half of its source);
-Height applies to both Top and Bottom. A small **Place** dropdown in the
-sidebar overrides the preference for a single open. Placement applies only
-when creating a new area — an already-open chat is always reused (never
-duplicated, never moved), and manual resizes are respected. The chat area
-and its log are ordinary Blender data, so `.blend`/workspace persistence
-carries them across project reopens and addon reloads; reopening
-reconnects instead of duplicating.
-
-Implementation note: Blender 5.3's `area_split` ignores its `cursor`
-argument and gives the new area the **minority side**: `factor ≤ 0.5`
-places it left (vertical) / bottom (horizontal), `factor > 0.5` right /
-top — a mapping verified in the 5.3 source *and* empirically across the
-default, Animation, and pre-split nonstandard layouts. Area rects use a
-**bottom-left origin** (`Area.y` grows upward — a common trap that
-inverts top/bottom reasoning). `core/placement.py` encodes the verified
-mapping for all four sides, and `bridge/chat.py` classifies the *actual*
-area rectangles from a main-thread tick (split geometry settles
-asynchronously) instead of trusting the factor. A wrong side is repaired
-with supported operations only: the misplaced area is removed with
-`area_join` (restoring the original layout) and the split is retried once
-with the reciprocal factor; a second failure leaves the layout untouched
-and reports an explicit error — placement is never silently wrong.
-(`area_swap` cannot repair sides: it exchanges space *data* between
-adjacent areas, not geometry — verified as a no-op for same-type areas.)
-
-### Sidebar (status surface)
-
-1. Type a modeling task in the Artisan panel, press **Start Task**.
-2. The agent observes the scene, discovers operations, reads schemas, and
-   executes them step by step. Watch the log.
-3. Destructive operations pause for **Approve / Reject** (configurable).
-4. **Pause / Resume / Cancel** are available at any time.
-5. When the agent calls `finish`, the summary appears in the log.
-
-If the configured model has no vision capability, renders are still written
-to disk but the harness explicitly tells the model they were *not* sent —
-visual evaluation is never faked; geometric metrics are used instead.
+Explicitly invoked, outside every normal suite: it starts a headless backend
+host, runs the installed Pi CLI with the adapter against it, and verifies
+**observable backend outcomes** — protocol negotiation, the seven tools, a
+created mesh, local + URL reference acquisition with hash-verified
+provenance, multi-view association on one target, and the recorded project
+history. A text-only model must not describe image content; the report keeps
+the model's own summary for human non-fabrication review.
 
 ## Current operation catalog (Milestones 1 + 2 + 3)
 
@@ -319,7 +244,7 @@ the deterministic expectation before accepting it.
   operation `executed` (validation and precondition failures never do), the
   operation name, and per-field `errors[]` with path, expected type /
   constraint, submitted type, valid enum values, missing-required and
-  unknown-parameter entries. No stack traces reach the model or the chat;
+  unknown-parameter entries. No stack traces reach the model or the caller;
   the human-readable failure line surfaces the first field discrepancy.
   Rejected calls provably do not mutate the scene (regression-tested).
 - **Bounded validation recovery** (`agent/session.py`): one corrected
@@ -353,6 +278,48 @@ the deterministic expectation before accepting it.
   decisions, deterministic geometry ops over hand-computed coordinate
   arrays, no plan restatement. Reasoning is never truncated and tool calls
   are never fabricated.
+
+### Milestone 4: agent-independent backend
+
+- **Backend extraction** (`backend/`): the same seven tools and the same
+  result shapes the native session produced now live behind a versioned
+  loopback JSON protocol (`artisan-agent-protocol` v1) with capability
+  discovery, correlation IDs, stable error codes, field-level validation
+  errors, authorization, cancellation, progress events, duplicate-request
+  handling, and graceful shutdown. Operation schemas are derived from the
+  registry (never duplicated) and carry the registry revision for cache
+  invalidation.
+- **Stage migration**: Stage A (protocol + service + transport, 14 real
+  Blender checks), Stage B (acquisition, Pi adapter, docs, GUI
+  responsiveness), Stage C (removal of the native chat/inference/agent loop
+  *only after* external integration passed its acceptance tests), Stage D
+  (full regression + live Pi verification). The gate held: nothing was
+  deleted until the Pi-driven flow was proven against real Blender.
+- **Reference acquisition** (`reference.acquire_*`, `engine/acquisition.py`):
+  local files, HTTPS/HTTP URLs, and hash-verified artifact transfer. Guards:
+  magic-byte + dimension sniffing, size/dimension caps, safe filenames,
+  pinned-IP connections (DNS-rebinding safe), bounded re-validated redirects,
+  and private/loopback destinations refused unless explicitly configured.
+  Downloads run off the main thread; registration reuses the existing
+  reference managed-copy/metadata/persistence system. Multi-view sheets
+  associate several crops with ONE target with explicit roles and full
+  provenance — view roles are never guessed; an unassigned crop registers as
+  `custom`/`unassigned_view`. Optional PDF handlers (`document.*`) validate,
+  enforce limits, keep page provenance, and fail clearly without PyMuPDF.
+- **Vision-capability boundary**: the backend never evaluates images.
+  `evaluate(kind=renders)` returns paths plus an explicit note that whether
+  any model may view them is the external agent's decision; text-only agents
+  can register and manage references without fabricating visual observations
+  (verified live with a text-only model).
+- **Project split**: Artisan owns geometry/references/evaluation/
+  checkpoints/diagnostics; conversational state lives with the external
+  agent. `finish` records backend operation completion only and says so.
+- **Removed after integration passed** (Stage C): native chat workspace,
+  transcript rendering, display modes, LLM configuration, streaming client,
+  the internal agent loop/session state machine, conversation persistence,
+  and the chat placement machinery. The minimal backend panel (status,
+  connected clients, approvals with local fallback, cancellation, recent
+  errors, diagnostics) replaces the chat surface.
 
 ### Reproducible demonstration
 
@@ -388,100 +355,78 @@ over-solid and silhouette-diff images, and a machine-readable report
 separating geometric correctness, projection correctness, visual similarity,
 and likeness (likeness never claimed). Exits nonzero if any invariant fails.
 
-```bash
-./tests/run_live_smoke.sh [report-json]
-```
-
-Explicitly-invoked live inference smoke test (kept out of every normal
-suite): probes HTTPS then HTTP on localhost:8000, discovers model ids from
-`/v1/models` (never hardcoded), streams one completion through the
-production client with time-to-first-token instrumentation, and runs one
-small agent interaction (one `discover` call + final reply). When the server
-is unavailable it reports SKIPPED and exits 0.
-
-```bash
-./tests/run_live_regression.sh [report-json]
-python tests/repro_validation_burn.py   # deterministic failure reproduction
-```
-
-Milestone 3.1 live regression scenario (explicitly invoked, outside every
-normal suite): a nine-step bounded scenario (discover → describe → valid
-execute → inspect → deliberately malformed per-axis scale → field-level
-feedback → corrected scalar resubmit → continue → checkpoint/finish) against
-the real endpoint with the real registry and session machinery over a
-pure-python stub scene. It measures model requests, tool calls, successes,
-validation failures, recoveries, refused identical resubmissions,
-reasoning-only turns, budget consumption, time to first success, elapsed
-time, and the outcome classification, and asserts the observable reliability
-properties (field-level feedback naming `scale`, recovery within bound, no
-budget exhaustion, honest termination class). `tests/repro_validation_burn.py`
-is the deterministic (no-network) reproduction of the observed live failure:
-array `scale` rejected with field-level details, nonmutation, bounded
-recovery inside the real session, and a burn-script comparison showing the
-old semantics exhausting the budget while the new policy terminates with a
-partial-progress report.
-
 ## Testing
 
 Pure-python suite (no Blender needed):
 
 ```bash
-uv run pytest          # 287 tests: validation, registry, engine math
+uv run pytest          # 183 tests: validation, registry, engine math
                        # (deform/organic/metrics + selection, topology,
                        # loft, mirror, transform, render-imaging, coords,
-                       # landmarks, references, silhouette projection),
-                       # LLM parsing/recovery, HTTP client, streaming
-                       # (SSE framing, fragment-ation, cancel), project
-                       # state (incl. plan + reference persistence), agent
-                       # session + conversational follow-ups, chat renderer,
-                       # construction plans (incl. M3 criteria), agent
-                       # execution reliability (schema cache, validation
-                       # envelopes, bounded recovery, stall/budget reports)
+                       # landmarks, references, silhouette projection,
+                       # acquisition guards), project state (incl. plan +
+                       # reference persistence), backend protocol
+                       # (envelopes, codes, dedup, service dispatch)
 ```
 
 Blender integration suites (headless, real Blender):
 
 ```bash
-./tests/run_blender_tests.sh      # Milestone 1: 18 checks
-./tests/run_construct_tests.sh    # Milestone 2: 23 checks
+./tests/run_blender_tests.sh        # M1 slice + backend end-to-end: 12 checks
+./tests/run_backend_tests.sh        # protocol/transport: 14 checks
+./tests/run_acquisition_tests.sh    # reference acquisition: 9 checks
+./tests/run_construct_tests.sh      # Milestone 2: 23 checks
 ./tests/run_render_visual_tests.sh  # render rig visual checks: 7
-./tests/run_reference_tests.sh    # Milestone 3: 11 checks
+./tests/run_reference_tests.sh      # Milestone 3: 11 checks
 ```
 
-Covers: catalog registration, deterministic organic mesh creation,
-region-limited deformation (verified no falloff leak), local smoothing,
-measurement/inspection/symmetry, voxel blend watertightness, validation
-error envelopes, checkpoint save/restore round-trip, diagnostic rendering,
-addon register/unregister, UI log CollectionProperty behavior (real
-`.add()`/`.remove()` semantics, worker-thread pushes, bounded 200-entry
-history, probe-result properties, probe message formatting), and a
-scripted end-to-end agent session over the real tool runner.
-
-GUI verification suite (real Blender GUI window, isolated user config):
+GUI verification suites (real Blender GUI window, isolated user config):
 
 ```bash
-./tests/run_gui_tests.sh          # config UI, probe feedback, chat workspace
-./tests/run_gui_placement_tests.sh  # chat placement: left/right/bottom,
-                                    # reuse, reload, project reopen
+./tests/run_gui_tests.sh          # backend config UI, panel, diagnostics
+./tests/run_backend_gui_tests.sh  # UI responsiveness during backend
+                                  # activity, approvals, cancellation
 ```
 
-Installs the addon into the isolated profile's addons directory exactly
-like a user install, then verifies with real UI rendering and screenshots:
-addon enable via `addon_utils`, preference persistence to the user config
-(binary `userpref.blend`), the sidebar **Model Configuration** section
-(shipped collapsed default + expanded render with all fields), and that
-the **Config** button opens the Preferences editor directly on the Add-ons
-page with the Artisan addon expanded. It also invokes the real **Probe
-Endpoint** operator against an unreachable endpoint and asserts the clear
-failure feedback (scene probe properties + formatted log lines) reaches the
-sidebar via the shared ui_log timer — with no task running — and screenshots
-it. Screenshots land in a temp dir reported at the end of the run.
+Live external-agent verification (explicitly invoked, never in normal
+suites; an unavailable backend/agent must not fail normal suites):
+
+```bash
+./tests/run_pi_live.sh [report-json] [timeout-seconds]
+```
 
 ## Verified functionality (Blender 5.3.1, macOS arm64)
 
-- All 287 pure tests, all 18 + 23 + 7 + 11 headless Blender integration
-  checks, all 16 GUI verification steps, and all 33 GUI chat-workspace
-  steps (two processes, including project reopen) pass.
+- All 183 pure tests, all 12 + 14 + 9 + 23 + 7 + 11 headless Blender
+  integration checks, the GUI configuration suite, and the GUI backend
+  responsiveness suite pass.
+- The backend transport was verified in real Blender: hello negotiation with
+  capabilities, real mesh creation through `tools.invoke`, destructive
+  operations gated on `awaiting_approval` and executed after an explicit
+  approval, rejection paths, cancellation semantics per queue state,
+  duplicate-request handling, bounded queues, and graceful shutdown. Jobs
+  execute on the main thread only (thread identities recorded by the test).
+- GUI responsiveness during backend activity is verified in a real Blender
+  GUI window: a UI heartbeat timer keeps firing while an external client
+  drives requests, approvals resolve through the protocol, and shutdown is
+  clean within the AGENTS.md time budgets.
+- Reference acquisition guards are unit-tested without network or Blender
+  (magic sniffing, PNG/JPEG dimension parsing, private-address detection,
+  SSRF destination checks, safe filenames, scheme restriction, payload
+  limits), and integration-tested headlessly: local registration with
+  provenance, hash/size-verified artifact transfer (both mismatch paths
+  rejected), multi-view crops sharing one target, ambiguous crops never
+  guessing roles, private URL destinations refused by default and accepted
+  only via explicit configuration, and acquisition provenance surviving
+  project reload.
+- The live Pi verification (`tests/run_pi_live.sh`, explicitly invoked)
+  passed with the real Pi CLI (1.10.0) and the user's configured text-only
+  model over oMLX: protocol v1 negotiated, seven tools listed, `PiLiveProbe`
+  created and inspected, a local reference and a URL reference acquired with
+  hash-verified provenance, three explicit views (front/left/back) associated
+  with one target, every operation recorded in the project history, and the
+  model's finish summary reporting only tool-returned facts while explicitly
+  declining to describe image content (no fabrication).
 - Milestone 2 construction operations verified against real bmesh geometry
   in Blender 5.3.1: lofted caps produce closed manifolds (Euler 2), open
   lofts report their rim boundary edges, extrude/inset/bridge/subdivide
@@ -499,86 +444,34 @@ it. Screenshots land in a temp dir reported at the end of the run.
   orthographic reference), topology preserved (closed manifold, single
   component), constraint-violating correction detected and rolled back,
   and wireframe-over-solid renders passing mechanical visual checks.
-- The live inference smoke (`tests/run_live_smoke.sh`, explicitly invoked)
-  passed against the local oMLX endpoint: HTTPS probed first (SSL error →
-  HTTP used), both served models discovered from `/v1/models`, the
-  advertised `llm`-typed model chosen for a text-only smoke, streaming
-  time-to-first-token measured at 10.08 s, and one agent interaction reached
-  `DONE` after a single `discover` tool call. With no server running it
-  reports SKIPPED and exits 0.
-- The Milestone 3.1 live regression (`tests/run_live_regression.sh`,
-  explicitly invoked) passed against the local oMLX endpoint with the
-  discovered Qwen 4 35B-A3B model: 11–12 model requests against a budget of
-  24, the nine-step scenario completed (`DONE`, termination `completed`),
-  the deliberately malformed per-axis `scale` array rejected with field-level
-  feedback (`scale: expected type number, got list`), every validation
-  failure recovered within the one-corrected-attempt bound, zero
-  reasoning-only turns, time to first successful operation 2.27 s, total
-  elapsed 8.56 s. The deterministic reproduction
-  (`tests/repro_validation_burn.py`) passes all of its checks, including the
-  burn-script comparison (old semantics exhaust the budget; the bounded
-  policy terminates with a truthful partial-progress report).
-- Diagnostic render rig verified in Blender 5.3.1: the original defect
-  (sun with default rotation + no ambient fill) rendered vertical walls
-  pure black against the transparent film (measured dark-foreground
-  fraction 1.0 on the head base). The rig now uses a camera-relative
-  aimed key light plus uniform ambient fill, bounding-sphere framing with
-  distance-scaled clip planes, and the Standard view transform; every
-  render is measured afterwards (coverage, unlit area, silhouette
-  connectivity, border contact, projected-bounds alignment) and the head
-  base measures dark-foreground 0.0 with a single connected silhouette
-  in all three views.
-- Addon registers/unregisters cleanly inside Blender (panel, operators,
-  scene properties, preferences).
-- UI logging is centralized in `bridge/ui_log.py`: thread-safe queue on
-  the producer side, main-thread flush timer writing real
-  CollectionProperty items (`.add()` + `.text`, bounded to 200 entries).
-  Worker threads never touch bpy directly. Flush exceptions are printed
-  and surfaced in the log — never silently swallowed.
-- **Probe Endpoint** shows clear success ("Endpoint OK — N model(s): …")
-  or failure ("Endpoint probe FAILED — HTTP 4xx/5xx …" / transport error)
-  in the sidebar without a running task; HTTP status and response detail
-  are included by `LLMClient.probe()`.
-- The sidebar shows agent state, iteration count, and elapsed time while
-  requesting (throttled redraws keep the counter ticking, so a slow
-  inference is distinguishable from a stalled request); session tick errors
-  are logged and retried with backoff instead of silently stopping the
-  session timer.
-- Checkpoints are real blend files; restore rolls the scene back exactly.
+- Diagnostic render rig verified in Blender 5.3.1: camera-relative aimed key
+  light plus uniform ambient fill, bounding-sphere framing with
+  distance-scaled clip planes, and the Standard view transform; every render
+  is measured afterwards (coverage, unlit area, silhouette connectivity,
+  border contact, projected-bounds alignment).
+- Addon registers/unregisters cleanly inside Blender (backend panel,
+  operators, scene properties, preferences).
+- UI logging is centralized in `bridge/ui_log.py`: thread-safe queue on the
+  producer side, main-thread flush timer writing real CollectionProperty
+  items (bounded to 200 entries). Worker threads never touch bpy directly.
+- Checkpoints are real blend files; restore rolls the scene back exactly
+  (verified headlessly; see limitations for the GUI-process caveat).
 - Diagnostic renders (front/three-quarter/etc.) render headlessly.
-- Conversational sessions work end-to-end in a real Blender window:
-  task → tool timeline → follow-up correction, with SSE streaming
-  (verified against a scripted local OpenAI-compatible SSE server),
-  conversation persistence in `project.json`, and restore after reload.
-- Chat rendering note: Blender 5.3 only repaints a Text Editor body when
-  `SpaceTextEditor.top` is assigned; `bridge/chat.py` uses that for both
-  display refresh and scrollback-aware autoscroll.
-- Chat placement is geometry-verified in a real GUI for all four
-directions: LEFT/RIGHT at the requested 28% width, TOP/BOTTOM at 30%
-height (including in a nonstandard pre-split layout where the placement
-target touches no window edge), classified from real `Area` rects with
-the bottom-left-origin convention (never list ordering, factor
-assumptions, or hardcoded coordinates); repeated opens reuse the single
-area; an unrelated Text Editor with user work is never adopted or
-overwritten; addon reload and a fresh-process project reopen both
-reconnect the existing chat without duplication.
-- Display modes are verified end-to-end in the GUI with marker events:
-  Clean/Balanced never render raw tool JSON; Debug restores everything
-  after Clean; errors and approvals are visible in every mode; toggle
-  close/reopen preserves the session object (sentinel-verified), the
-  conversation, the viewport, and unrelated editors; manual editor-type
-  changes are detected and the toggle adapts.
 
 ### Known limitations
 
-- Live GUI session against a real inference server has not been exercised
-  in CI here; the live smoke and live regression run headless (no GUI).
-  Streaming and completion are covered against a local scripted
-  OpenAI-compatible SSE server (wire-format compatibility), and the headless
-  live runs prove real-model compatibility for chat, one agent turn, and the
-  nine-step reliability scenario. The configuration UI and chat workspace
-  are verified in a real Blender GUI window with an isolated profile
-  (run_gui_tests.sh).
+- **`checkpoint.restore` inside a live GUI process**: restoring from a
+  background-queue job in a running GUI session silently kills Blender
+  (`wm.open_mainfile` from the main-thread pump timer is not safe in the GUI
+  event loop — verified by controlled reproduction: the same approve-restore
+  flow completes headlessly, `RESTORE_OK_HEADLESS`, while the GUI process
+  dies right after `Read blend`). Headless restore is verified; in the GUI,
+  restore should be triggered from a fresh process or the native checkpoint
+  tooling. Reported, not silently worked around.
+- The live Pi verification runs headless (background Blender host + Pi CLI);
+  a live *GUI* Blender driven by an external agent has not been exercised
+  end-to-end here, though the GUI backend suite covers transport,
+  approvals, cancellation, and UI responsiveness in a real GUI window.
 - Reference images are managed, calibrated, and compared, but there is no
   AI image generation/enhancement and no semantic feature recognition:
   references are ingested as provided and compared mechanically.
@@ -592,18 +485,20 @@ reconnect the existing chat without duplication.
 - The head-base demonstration verifies geometry and topology, not likeness:
   the lofted profile stack is a stylized blockout, and "looks like a head"
   remains a human/vision judgment (the demo says so in its report).
-- Only one concurrent agent session; single-scene projects.
-- `checkpoint.restore` reopens the blend file, discarding unsaved changes
-  (gated behind user approval).
+- Single-scene projects; one backend instance per Blender process.
+- PDF support requires PyMuPDF, which is not a bundled dependency; without
+  it the document handlers fail with a clear, actionable message.
 
 ## Next milestone (proposed)
 
 1. Richer sculpt vocabulary: crease/carve with controlled falloff,
    proportional landmark protection, mirrored deformation.
-2. Hard-surface construction set: parametric extrusion/inset/boolean
-   workflows built on the Milestone-2 region-editing operations.
-3. Correction-loop automation: discrepancy → region → registry op →
-   expected effect → bounded correction → re-evaluate → accept/reject/
-   rollback, driven by plan criteria rather than hand-written demos.
+2. Hard-surface construction set: parametric extrusion/inset workflows
+   built on the Milestone-2 region-editing operations.
+3. Correction-loop automation driven by plan criteria rather than
+   hand-written demos.
 4. Vision-assisted reference evaluation against real (non-orthographic)
-   artwork, with explicit uncertainty reporting.
+   artwork, with explicit uncertainty reporting — executed by the external
+   agent's own vision capability, never fabricated inside the backend.
+5. Additional adapters beyond Pi (the protocol and adapter contract are
+   deliberately agent-agnostic).
